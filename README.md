@@ -32,3 +32,8 @@ erase/update firmware or write a PSK. It does not capture a fingerprint yet.
 Do not run a renamed `run_5117.py` on a 5125. Although both devices can report
 the same ST411 chip ID, their application firmware, secure-storage behaviour,
 image geometry, and capture sequences are not interchangeable.
+
+An experimental host-side libfprint driver, English GTK test interface, and
+step-by-step Ubuntu instructions are available in
+[`goodix5125/`](goodix5125/README.md). The system driver is intentionally
+fail-closed after installation and requires a separate attended-test opt-in.

@@ -1,0 +1,3573 @@
+diff --git a/libfprint/drivers/goodix5125/goodix5125.c b/libfprint/drivers/goodix5125/goodix5125.c
+new file mode 100644
+index 0000000..377832c
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/goodix5125.c
+@@ -0,0 +1,2418 @@
++// SPDX-License-Identifier: LGPL-2.1+
++//
++// Goodix 27c6:5125 experimental driver (reverse engineered transport + host-side matcher via sigfm).
++//
++// Privacy: this driver never writes raw fingerprint images to disk unless explicitly instrumented.
++
++#define FP_COMPONENT "goodix5125"
++
++#include "drivers_api.h"
++
++#include "goodix5125.h"
++#include "goodix5125_crypto.h"
++#include "goodix5125_frames.h"
++#include "goodix5125_image.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <glib/gstdio.h>
++#include <libusb.h>
++#include <openssl/err.h>
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
++#include <openssl/rand.h>
++#include <openssl/ssl.h>
++#include <stdint.h>
++#include <string.h>
++#include <unistd.h>
++
++// C ABI from drivers/goodix5125/sigfm.cpp
++int goodix_sigfm_compute_template(const uint8_t *img, int w, int h, uint8_t **out, size_t *out_len);
++double goodix_sigfm_match_template(const uint8_t *img, int w, int h, const uint8_t *tmpl, size_t tmpl_len);
++double goodix_sigfm_match_templates(const uint8_t *tmpl_a, size_t len_a, const uint8_t *tmpl_b, size_t len_b);
++void goodix_sigfm_free(void *p);
++
++#define GOODIX_VID 0x27c6
++#define GOODIX_PID 0x5125
++
++// Endpoints for this device (from reverse engineering).
++#define EP_OUT 0x01
++#define EP_IN 0x81
++
++#define GOODIX5125_HOST_CACHE_LEN 332
++#define GOODIX5125_PSK_HASH_LEN 32
++#define GOODIX5125_WEAK_EVIDENCE_SCORE 19.0
++#define GOODIX5125_WEAK_EVIDENCE_REQUIRED 3
++
++/* Prefix every stored matcher template so data produced without ChicagoHS
++ * flat-field correction can never participate in verification. */
++static const guint8 goodix5125_template_prefix[] = {
++  'G', 'X', 'H', '4', 4, GOODIX5125_IMAGE_WIDTH, GOODIX5125_IMAGE_HEIGHT, 0
++};
++
++static int goodix5125_ssl_ex_index = -1;
++
++struct GoodixFrame {
++  uint8_t magic;
++  uint16_t declared_len;
++  uint8_t header_sum;
++  uint8_t *body;
++};
++
++typedef struct {
++  uint8_t *buf;
++  size_t len;
++  size_t cap;
++} RxState;
++
++typedef struct Goodix5125Session Goodix5125Session;
++
++struct _FpiDeviceGoodix5125 {
++  FpDevice parent;
++
++  libusb_context *usb;
++  libusb_device_handle *h;
++  uint8_t psk[64];
++  size_t psk_len;
++
++  gboolean cancel;
++
++  gboolean has_pending_b0;
++  struct GoodixFrame pending_b0;
++
++  /* We use g_task_run_in_thread() for enroll/verify and do synchronous libusb I/O there.
++   * fprintd may close the device while these workers are still running; if we tear down
++   * libusb underneath, the worker can SEGV. Track active workers and defer libusb close. */
++  gint worker_count;
++  guint close_poll_id;
++
++  /* Optional performance mode: keep libusb handle + TLS session warm across open/close
++   * cycles within the same fprintd process (reduces per-auth latency). */
++  gboolean keepalive;
++  gboolean sess_ready;
++  Goodix5125Session *sess;
++};
++
++G_DEFINE_TYPE(FpiDeviceGoodix5125, fpi_device_goodix5125, FP_TYPE_DEVICE)
++
++static void frame_free(struct GoodixFrame *f) {
++  g_free(f->body);
++  f->body = NULL;
++}
++
++static gboolean keepalive_enabled(void) {
++  const char *v = g_getenv("GOODIX5125_KEEPALIVE");
++  return v && v[0] && v[0] != '0';
++}
++
++static gboolean fast_init_enabled(void) {
++  const char *v = g_getenv("GOODIX5125_FAST_INIT");
++  /* The commands skipped in fast mode produced no reply in both the Windows
++   * traces and repeated hardware tests.  Keep an opt-out for diagnostics. */
++  return !v || !v[0] || v[0] != '0';
++}
++
++static gboolean auto_provision_enabled(void) {
++  const char *v = g_getenv("GOODIX5125_AUTO_PROVISION");
++  return !v || !v[0] || v[0] != '0';
++}
++
++static gboolean experimental_match_enabled(void) {
++  /* Deliberately use a new opt-in name.  GOODIX5125_UNSAFE_RAW_MATCH was used
++   * by builds that compared packed transport bytes and must never silently
++   * enable the corrected matcher. */
++  const char *v = g_getenv("GOODIX5125_EXPERIMENTAL_MATCH");
++  return v && g_strcmp0(v, "1") == 0;
++}
++
++static guint enroll_reposition_pause_ms(void) {
++  const char *value = g_getenv("GOODIX5125_ENROLL_PAUSE_MS");
++  if (value && value[0]) {
++    guint64 parsed = g_ascii_strtoull(value, NULL, 10);
++    if (parsed >= 1000 && parsed <= 10000)
++      return (guint)parsed;
++    fp_warn("ignoring invalid GOODIX5125_ENROLL_PAUSE_MS=%s", value);
++  }
++  return 3000;
++}
++
++static guint verify_capture_attempts(void) {
++  const char *value = g_getenv("GOODIX5125_VERIFY_ATTEMPTS");
++  if (value && value[0]) {
++    guint64 parsed = g_ascii_strtoull(value, NULL, 10);
++    if (parsed >= 1 && parsed <= 3)
++      return (guint)parsed;
++    fp_warn("ignoring invalid GOODIX5125_VERIFY_ATTEMPTS=%s", value);
++  }
++  /* Persistent/fail-closed operation does not silently multiply biometric
++   * attempts.  The attended live-test drop-in explicitly opts into three. */
++  return 1;
++}
++
++static gboolean
++goodix5125_template_payload (const guint8  *serialized,
++                             gsize          serialized_len,
++                             const guint8 **payload,
++                             gsize         *payload_len)
++{
++  if (serialized == NULL ||
++      serialized_len <= sizeof (goodix5125_template_prefix) ||
++      memcmp (serialized, goodix5125_template_prefix,
++              sizeof (goodix5125_template_prefix)) != 0)
++    return FALSE;
++
++  *payload = serialized + sizeof (goodix5125_template_prefix);
++  *payload_len = serialized_len - sizeof (goodix5125_template_prefix);
++  return TRUE;
++}
++
++static void ssl_info_cb(const SSL *ssl, int where, int ret) {
++  if (where & SSL_CB_LOOP)
++    fp_dbg("tls state: %s", SSL_state_string_long(ssl));
++  if (where & SSL_CB_HANDSHAKE_START)
++    fp_dbg("tls handshake start");
++  if (where & SSL_CB_HANDSHAKE_DONE)
++    fp_dbg("tls handshake done");
++  if (where & SSL_CB_ALERT)
++    fp_warn("tls alert %s: %s",
++            (where & SSL_CB_READ) ? "read" : "write",
++            SSL_alert_desc_string_long(ret));
++}
++
++static void log_openssl_errors(const char *context) {
++  unsigned long code;
++  gboolean found = FALSE;
++
++  while ((code = ERR_get_error()) != 0) {
++    char message[256];
++    ERR_error_string_n(code, message, sizeof(message));
++    fp_warn("%s: %s", context, message);
++    found = TRUE;
++  }
++  if (!found)
++    fp_warn("%s: OpenSSL did not provide an error", context);
++}
++
++static void stash_pending_b0(FpiDeviceGoodix5125 *self, struct GoodixFrame *f) {
++  if (!self || !f || f->magic != 0xb0)
++    return;
++  if (self->has_pending_b0)
++    frame_free(&self->pending_b0);
++  self->pending_b0 = *f;
++  memset(f, 0, sizeof(*f));
++  self->has_pending_b0 = TRUE;
++}
++
++static uint8_t goodix_sum(uint8_t magic, uint16_t len) {
++  return (uint8_t)((magic + (len & 0xff) + ((len >> 8) & 0xff)) & 0xff);
++}
++
++static int rx_append(RxState *rx, const uint8_t *data, size_t n) {
++  if (n == 0)
++    return 0;
++  if (rx->len + n > rx->cap) {
++    size_t newcap = rx->cap ? rx->cap : 4096;
++    while (newcap < rx->len + n)
++      newcap *= 2;
++    uint8_t *p = g_realloc(rx->buf, newcap);
++    if (!p)
++      return -1;
++    rx->buf = p;
++    rx->cap = newcap;
++  }
++  memcpy(rx->buf + rx->len, data, n);
++  rx->len += n;
++  return 0;
++}
++
++static void rx_consume(RxState *rx, size_t n) {
++  if (n >= rx->len) {
++    rx->len = 0;
++    return;
++  }
++  memmove(rx->buf, rx->buf + n, rx->len - n);
++  rx->len -= n;
++}
++
++static gboolean valid_header(const uint8_t *p, size_t n) {
++  if (n < 4)
++    return FALSE;
++  if (p[0] != 0xa0 && p[0] != 0xb0)
++    return FALSE;
++  uint8_t sum = (uint8_t)((p[0] + p[1] + p[2]) & 0xff);
++  return sum == p[3];
++}
++
++static int usb_read_more(FpiDeviceGoodix5125 *self, RxState *rx, int timeout_ms) {
++  uint8_t tmp[4096];
++  int xfer = 0;
++  int rc = libusb_bulk_transfer(self->h, EP_IN, tmp, (int)sizeof(tmp), &xfer, timeout_ms);
++  if (rc == LIBUSB_ERROR_TIMEOUT)
++    return 0;
++  if (rc != 0)
++    return -1;
++  if (xfer <= 0)
++    return 0;
++  return rx_append(rx, tmp, (size_t)xfer);
++}
++
++static int recv_frame(FpiDeviceGoodix5125 *self, RxState *rx, int timeout_ms, struct GoodixFrame *out) {
++  memset(out, 0, sizeof(*out));
++  for (;;) {
++    while (rx->len < 4) {
++      int rc = usb_read_more(self, rx, timeout_ms);
++      if (rc < 0)
++        return -1;
++      if (rc == 0)
++        return 0;
++    }
++    if (!valid_header(rx->buf, rx->len)) {
++      rx_consume(rx, 1);
++      continue;
++    }
++    uint8_t magic = rx->buf[0];
++    uint16_t dlen = (uint16_t)(rx->buf[1] | ((uint16_t)rx->buf[2] << 8));
++    uint8_t hsum = rx->buf[3];
++    size_t total = 4u + (size_t)dlen;
++    while (rx->len < total) {
++      int rc = usb_read_more(self, rx, timeout_ms);
++      if (rc < 0)
++        return -1;
++      if (rc == 0)
++        return 0;
++    }
++    uint8_t *body = g_malloc(dlen ? dlen : 1);
++    if (!body)
++      return -1;
++    if (dlen)
++      memcpy(body, rx->buf + 4, dlen);
++    rx_consume(rx, total);
++    out->magic = magic;
++    out->declared_len = dlen;
++    out->header_sum = hsum;
++    out->body = body;
++    return 1;
++  }
++}
++
++static int send_bulk_padded(FpiDeviceGoodix5125 *self, const uint8_t *data, size_t len, int timeout_ms) {
++  // Windows behavior: always 64-byte bulk writes, zero-padded.
++  size_t off = 0;
++  while (off < len) {
++    uint8_t tmp[64];
++    memset(tmp, 0, sizeof(tmp));
++    size_t take = (len - off) > 64 ? 64 : (len - off);
++    memcpy(tmp, data + off, take);
++    int xfer = 0;
++    int rc = libusb_bulk_transfer(self->h, EP_OUT, tmp, (int)sizeof(tmp), &xfer, timeout_ms);
++    if (rc != 0 || xfer != (int)sizeof(tmp))
++      return -1;
++    off += take;
++  }
++  if (len == 0) {
++    uint8_t tmp[64];
++    memset(tmp, 0, sizeof(tmp));
++    int xfer = 0;
++    int rc = libusb_bulk_transfer(self->h, EP_OUT, tmp, (int)sizeof(tmp), &xfer, timeout_ms);
++    if (rc != 0 || xfer != (int)sizeof(tmp))
++      return -1;
++  }
++  return 0;
++}
++
++static int send_a0_wire(FpiDeviceGoodix5125 *self, const uint8_t *wire, size_t len) {
++  if (len < 6)
++    return -1;
++  return send_bulk_padded(self, wire, len, 1000);
++}
++
++static int send_b0_record(FpiDeviceGoodix5125 *self, const uint8_t *tls, size_t tls_len) {
++  if (tls_len > 0xffff)
++    return -1;
++  uint16_t dlen = (uint16_t)tls_len;
++  size_t total = 4u + tls_len;
++  uint8_t *buf = g_malloc(total ? total : 1);
++  if (!buf)
++    return -1;
++  buf[0] = 0xb0;
++  buf[1] = (uint8_t)(dlen & 0xff);
++  buf[2] = (uint8_t)((dlen >> 8) & 0xff);
++  buf[3] = goodix_sum(0xb0, dlen);
++  if (tls_len)
++    memcpy(buf + 4, tls, tls_len);
++  int rc = send_bulk_padded(self, buf, total, 1000);
++  g_free(buf);
++  return rc;
++}
++
++static unsigned int psk_cb(SSL *ssl, const char *identity, unsigned char *psk, unsigned int max_psk_len) {
++  FpiDeviceGoodix5125 *self = NULL;
++  if (goodix5125_ssl_ex_index >= 0)
++    self = (FpiDeviceGoodix5125 *)SSL_get_ex_data(ssl, goodix5125_ssl_ex_index);
++  if (!self || self->psk_len == 0 || self->psk_len > max_psk_len) {
++    fp_warn("tls PSK callback rejected identity=%s self=%s psk_len=%zu max=%u",
++            identity ? identity : "(null)", self ? "ok" : "missing",
++            self ? self->psk_len : 0, max_psk_len);
++    return 0;
++  }
++  fp_info("tls PSK callback identity=%s psk_len=%zu",
++          identity ? identity : "(null)", self->psk_len);
++  memcpy(psk, self->psk, self->psk_len);
++  return (unsigned int)self->psk_len;
++}
++
++static int flush_tls_wbio(FpiDeviceGoodix5125 *self, BIO *wbio) {
++  uint8_t buf[32768];
++  size_t buf_len = 0;
++
++  for (;;) {
++    int pending = BIO_pending(wbio);
++    if (pending <= 0)
++      break;
++    if ((size_t)pending > sizeof(buf) - buf_len)
++      pending = (int)(sizeof(buf) - buf_len);
++    if (pending <= 0)
++      break;
++    int n = BIO_read(wbio, buf + buf_len, pending);
++    if (n <= 0)
++      break;
++    buf_len += (size_t)n;
++  }
++  if (buf_len == 0)
++    return 0;
++
++  const char *combined = g_getenv("GOODIX_COMBINED_TLS");
++  if (!combined || combined[0] != '0') {
++    /* Default to combined mode; it matches observed Windows behavior better. */
++    fp_dbg("tls tx: combined=%zu bytes", buf_len);
++    return send_b0_record(self, buf, buf_len);
++  }
++
++  /* Record-splitting mode (fallback). */
++  size_t off = 0;
++  while (off + 5 <= buf_len) {
++    uint16_t rec_len = (uint16_t)((buf[off + 3] << 8) | buf[off + 4]);
++    size_t total = 5u + (size_t)rec_len;
++    if (off + total > buf_len)
++      break;
++    fp_dbg("tls tx: record type=0x%02x payload=%u bytes", buf[off], (unsigned)rec_len);
++    if (send_b0_record(self, buf + off, total) < 0)
++      return -1;
++    off += total;
++  }
++  return 0;
++}
++
++static int tls_handshake_pump(FpiDeviceGoodix5125 *self, RxState *rx, SSL *ssl) {
++  BIO *rbio = SSL_get_rbio(ssl);
++  BIO *wbio = SSL_get_wbio(ssl);
++
++  int idle_reads = 0;
++  ERR_clear_error();
++  fp_info("tls pump started");
++  while (!SSL_is_init_finished(ssl) && idle_reads < 15) {
++    int r = SSL_do_handshake(ssl);
++    if (r == 1)
++      break;
++    int err = SSL_get_error(ssl, r);
++
++    if (flush_tls_wbio(self, wbio) < 0) {
++      fp_warn("tls handshake: USB write failed");
++      return -1;
++    }
++
++    if (err == SSL_ERROR_WANT_READ) {
++      struct GoodixFrame f;
++      int rc = recv_frame(self, rx, 1000, &f);
++      if (rc < 0) {
++        fp_warn("tls handshake: USB read failed");
++        return -1;
++      }
++      if (rc == 0) {
++        idle_reads++;
++        continue;
++      }
++      idle_reads = 0;
++      if (f.magic == 0xb0) {
++        int frame_len = (int)f.declared_len;
++        fp_info("tls pump received B0 frame: %d bytes", frame_len);
++        if (frame_len >= 5)
++          fp_dbg("tls rx: %d bytes, record type=0x%02x payload=%u",
++                 frame_len, f.body[0], (unsigned)((f.body[3] << 8) | f.body[4]));
++        else
++          fp_dbg("tls rx: %d bytes", frame_len);
++        int bw = BIO_write(rbio, f.body, frame_len);
++        frame_free(&f);
++        if (bw != frame_len) {
++          fp_warn("tls handshake: BIO_write wrote %d of %d bytes", bw, frame_len);
++          return -1;
++        }
++      } else {
++        fp_dbg("tls handshake: ignored A0 frame cmd=%02x%02x len=%u",
++               f.declared_len >= 1 ? f.body[0] : 0,
++               f.declared_len >= 2 ? f.body[1] : 0,
++               (unsigned)f.declared_len);
++        frame_free(&f);
++      }
++      continue;
++    }
++    if (err == SSL_ERROR_WANT_WRITE)
++      continue;
++    fp_warn("tls handshake: SSL_do_handshake failed (ssl_error=%d, state=%s)",
++            err, SSL_state_string_long(ssl));
++    log_openssl_errors("tls handshake");
++    return -1;
++  }
++  if (!SSL_is_init_finished(ssl)) {
++    fp_warn("tls handshake: timed out waiting for the sensor (state=%s)",
++            SSL_state_string_long(ssl));
++    return -1;
++  }
++  if (flush_tls_wbio(self, wbio) < 0)
++    return -1;
++  {
++    const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
++    fp_info("tls ready: version=%s cipher=%s",
++            SSL_get_version(ssl), cipher ? SSL_CIPHER_get_name(cipher) : "(none)");
++  }
++  return 0;
++}
++
++static int is_ack_for_cmd(const struct GoodixFrame *f, uint8_t cmd0) {
++  if (f->magic != 0xa0)
++    return 0;
++  if (f->declared_len != 6)
++    return 0;
++  const uint8_t *b = f->body;
++  return (b[0] == 0xb0 && b[1] == 0x03 && b[2] == 0x00 && b[3] == cmd0);
++}
++
++static int deadline_slice_ms(gint64 deadline, int maximum_ms) {
++  gint64 remaining_us = deadline - g_get_monotonic_time();
++  if (remaining_us <= 0)
++    return 0;
++  gint64 remaining_ms = (remaining_us + 999) / 1000;
++  return (int)MIN(remaining_ms, maximum_ms);
++}
++
++static int wait_for_ack(FpiDeviceGoodix5125 *self, RxState *rx, uint8_t cmd0, int timeout_ms) {
++  gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
++  for (;;) {
++    struct GoodixFrame f;
++    if (self->cancel)
++      return -1;
++    int slice = deadline_slice_ms(deadline, 50);
++    if (slice <= 0)
++      return 0;
++    int rc = recv_frame(self, rx, slice, &f);
++    if (rc < 0)
++      return -1;
++    if (rc == 0)
++      continue;
++    if (f.magic == 0xb0) {
++      stash_pending_b0(self, &f);
++      frame_free(&f);
++      continue;
++    }
++    int ok = is_ack_for_cmd(&f, cmd0);
++    frame_free(&f);
++    if (ok)
++      return 1;
++  }
++}
++
++static int wait_for_a0_cmd_frame(FpiDeviceGoodix5125 *self, RxState *rx,
++                                 uint8_t cmd0, uint8_t cmd1, int timeout_ms,
++                                 struct GoodixFrame *out) {
++  gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
++  if (out)
++    memset(out, 0, sizeof(*out));
++  for (;;) {
++    struct GoodixFrame f;
++    if (self->cancel)
++      return -1;
++    int slice = deadline_slice_ms(deadline, 250);
++    if (slice <= 0)
++      return 0;
++    int rc = recv_frame(self, rx, slice, &f);
++    if (rc < 0)
++      return -1;
++    if (rc == 0)
++      continue;
++    if (f.magic == 0xb0) {
++      stash_pending_b0(self, &f);
++      frame_free(&f);
++      continue;
++    }
++    int ok = (f.magic == 0xa0 && f.declared_len >= 2 && f.body[0] == cmd0 && f.body[1] == cmd1);
++    if (ok) {
++      if (out) {
++        *out = f;
++        memset(&f, 0, sizeof(f));
++      }
++      frame_free(&f);
++      return 1;
++    }
++    frame_free(&f);
++  }
++}
++
++static int wait_for_a0_cmd(FpiDeviceGoodix5125 *self, RxState *rx,
++                           uint8_t cmd0, uint8_t cmd1, int timeout_ms) {
++  struct GoodixFrame f;
++  int rc = wait_for_a0_cmd_frame(self, rx, cmd0, cmd1, timeout_ms, &f);
++  if (rc > 0)
++    frame_free(&f);
++  return rc;
++}
++
++static int drain_ready(FpiDeviceGoodix5125 *self, RxState *rx, int total_ms) {
++  gint64 deadline = g_get_monotonic_time() + (gint64)total_ms * 1000;
++  for (;;) {
++    struct GoodixFrame f;
++    if (self->cancel)
++      return -1;
++    int slice = deadline_slice_ms(deadline, 25);
++    if (slice <= 0)
++      return 0;
++    int rc = recv_frame(self, rx, slice, &f);
++    if (rc < 0)
++      return -1;
++    if (rc == 0)
++      continue;
++    if (f.magic == 0xb0) {
++      stash_pending_b0(self, &f);
++      frame_free(&f);
++      return 0;
++    }
++    frame_free(&f);
++  }
++}
++
++static int run_a0_script(FpiDeviceGoodix5125 *self, RxState *rx, const struct GoodixBlob *frames, size_t count) {
++  gboolean fast = fast_init_enabled();
++
++  for (size_t i = 0; i < count; i++) {
++    const uint8_t *p = frames[i].data;
++    size_t len = frames[i].len;
++    if (len < 6)
++      return -1;
++    uint8_t cmd0 = p[4];
++    uint8_t cmd1 = p[5];
++    gint64 started = g_get_monotonic_time();
++    if (send_bulk_padded(self, p, len, 1000) < 0)
++      return -1;
++    /* d103 seems special in traces; best effort ack drain only. */
++    if (!(cmd0 == 0xd1 && cmd1 == 0x03)) {
++      int ack = 0;
++      if (fast && ((cmd0 == 0x01 && cmd1 == 0x05) ||
++                   (cmd0 == 0xd5 && cmd1 == 0x03) ||
++                   (cmd0 == 0x97 && cmd1 == 0x03))) {
++        /* These commands produced no IN frame in every captured working trace. */
++      } else if (fast && cmd0 == 0xaf && cmd1 == 0x06) {
++        ack = wait_for_a0_cmd(self, rx, 0xae, 0x11, 300);
++      } else {
++        ack = wait_for_ack(self, rx, cmd0, fast ? 300 : 800);
++        if (drain_ready(self, rx, fast ? 50 : 200) < 0)
++          return -1;
++      }
++      fp_dbg("init[%zu/%zu] cmd=%02x%02x reply=%d elapsed=%.1f ms%s",
++             i + 1, count, cmd0, cmd1, ack,
++             (g_get_monotonic_time() - started) / 1000.0,
++             fast ? " fast" : "");
++      if (ack < 0)
++        return -1;
++    }
++  }
++  return 0;
++}
++
++struct TlsKeys12 {
++  uint8_t client_write_key[16];
++  uint8_t server_write_key[16];
++  uint8_t client_fixed_iv[4];
++  uint8_t server_fixed_iv[4];
++};
++
++static void tls12_prf_sha256(const uint8_t *secret, size_t secret_len,
++                             const uint8_t *label, size_t label_len,
++                             const uint8_t *seed, size_t seed_len,
++                             uint8_t *out, size_t out_len) {
++  /* TLS 1.2 PRF (SHA256): P_hash(secret, label || seed) */
++  uint8_t a[32];
++  uint8_t tmp[32];
++  unsigned int l = 0;
++
++  g_autofree uint8_t *label_seed = g_malloc(label_len + seed_len);
++  memcpy(label_seed, label, label_len);
++  memcpy(label_seed + label_len, seed, seed_len);
++
++  HMAC(EVP_sha256(), secret, (int)secret_len, label_seed, (int)(label_len + seed_len), a, &l);
++
++  g_autofree uint8_t *buf = g_malloc(sizeof(a) + label_len + seed_len);
++  size_t produced = 0;
++  while (produced < out_len) {
++    memcpy(buf, a, sizeof(a));
++    memcpy(buf + sizeof(a), label_seed, label_len + seed_len);
++    HMAC(EVP_sha256(), secret, (int)secret_len, buf, (int)(sizeof(a) + label_len + seed_len), tmp, &l);
++
++    size_t take = (out_len - produced) < sizeof(tmp) ? (out_len - produced) : sizeof(tmp);
++    memcpy(out + produced, tmp, take);
++    produced += take;
++
++    HMAC(EVP_sha256(), secret, (int)secret_len, a, (int)sizeof(a), a, &l);
++  }
++}
++
++static void tls12_derive_keyblock(const uint8_t master[48], const uint8_t client_random[32], const uint8_t server_random[32],
++                                  struct TlsKeys12 *keys) {
++  uint8_t seed[64];
++  memcpy(seed, server_random, 32);
++  memcpy(seed + 32, client_random, 32);
++  uint8_t kb[40];
++  tls12_prf_sha256(master, 48, (const uint8_t *)"key expansion", 13, seed, sizeof(seed), kb, sizeof(kb));
++  memcpy(keys->client_write_key, kb + 0, 16);
++  memcpy(keys->server_write_key, kb + 16, 16);
++  memcpy(keys->client_fixed_iv, kb + 32, 4);
++  memcpy(keys->server_fixed_iv, kb + 36, 4);
++}
++
++static int aes128gcm_tls12_decrypt(const uint8_t key[16], const uint8_t fixed_iv[4], uint64_t seq, uint8_t content_type,
++                                  const uint8_t ver[2], const uint8_t *cipher, size_t cipher_len,
++                                  uint8_t *out, size_t *out_len) {
++  if (cipher_len < 8 + 16)
++    return -1;
++  const uint8_t *explicit_nonce = cipher;
++  const uint8_t *enc = cipher + 8;
++  size_t enc_len = cipher_len - 8;
++  if (enc_len < 16)
++    return -1;
++  size_t pt_len = enc_len - 16;
++  const uint8_t *tag = enc + pt_len;
++
++  uint8_t nonce[12];
++  memcpy(nonce, fixed_iv, 4);
++  memcpy(nonce + 4, explicit_nonce, 8);
++
++  uint8_t aad[13];
++  aad[0] = (uint8_t)((seq >> 56) & 0xff);
++  aad[1] = (uint8_t)((seq >> 48) & 0xff);
++  aad[2] = (uint8_t)((seq >> 40) & 0xff);
++  aad[3] = (uint8_t)((seq >> 32) & 0xff);
++  aad[4] = (uint8_t)((seq >> 24) & 0xff);
++  aad[5] = (uint8_t)((seq >> 16) & 0xff);
++  aad[6] = (uint8_t)((seq >> 8) & 0xff);
++  aad[7] = (uint8_t)(seq & 0xff);
++  aad[8] = content_type;
++  aad[9] = ver[0];
++  aad[10] = ver[1];
++  aad[11] = (uint8_t)((pt_len >> 8) & 0xff);
++  aad[12] = (uint8_t)(pt_len & 0xff);
++
++  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
++  if (!ctx)
++    return -1;
++  int ok = 0;
++  int len = 0;
++  int outl = 0;
++
++  if (EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1)
++    goto done;
++  if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1)
++    goto done;
++  if (EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) != 1)
++    goto done;
++  if (EVP_DecryptUpdate(ctx, NULL, &len, aad, (int)sizeof(aad)) != 1)
++    goto done;
++  if (EVP_DecryptUpdate(ctx, out, &len, enc, (int)pt_len) != 1)
++    goto done;
++  outl = len;
++  if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) != 1)
++    goto done;
++  if (EVP_DecryptFinal_ex(ctx, out + outl, &len) != 1)
++    goto done;
++  outl += len;
++  *out_len = (size_t)outl;
++  ok = 1;
++
++done:
++  EVP_CIPHER_CTX_free(ctx);
++  return ok ? 0 : -1;
++}
++
++static gboolean derive_tls_keys(SSL *ssl, struct TlsKeys12 *keys, GError **error) {
++  SSL_SESSION *sess = SSL_get_session(ssl);
++  if (!sess) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "TLS session missing");
++    return FALSE;
++  }
++  uint8_t master[48];
++  uint8_t cr[32];
++  uint8_t sr[32];
++  size_t mlen = (size_t)SSL_SESSION_get_master_key(sess, master, sizeof(master));
++  if (mlen != sizeof(master) ||
++      SSL_get_client_random(ssl, cr, sizeof(cr)) != (int)sizeof(cr) ||
++      SSL_get_server_random(ssl, sr, sizeof(sr)) != (int)sizeof(sr)) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "Failed to extract TLS master/randoms");
++    return FALSE;
++  }
++  tls12_derive_keyblock(master, cr, sr, keys);
++  return TRUE;
++}
++
++static int tls_read_app_frame(FpiDeviceGoodix5125 *self, GCancellable *cancellable, RxState *rx, SSL *ssl, const struct TlsKeys12 *keys,
++                              uint8_t *out, size_t out_cap, size_t *out_len) {
++  int idle_ticks = 0;
++  int b0_seen = 0;
++  BIO *rbio = SSL_get_rbio(ssl);
++
++  for (;;) {
++    if (self->cancel || (cancellable && g_cancellable_is_cancelled(cancellable)))
++      return -1;
++    struct GoodixFrame f;
++    int rc;
++    if (self->has_pending_b0) {
++      f = self->pending_b0;
++      memset(&self->pending_b0, 0, sizeof(self->pending_b0));
++      self->has_pending_b0 = FALSE;
++      rc = 1;
++    } else {
++      rc = recv_frame(self, rx, 2000, &f);
++    }
++    if (rc < 0)
++      return -1;
++    if (rc == 0)
++      goto on_idle;
++
++    if (f.magic != 0xb0) {
++      if (f.magic == 0xa0 && f.declared_len >= 2 && f.body[0] == 0xda && f.body[1] == 0x03) {
++        /* Device "wait touch" hint; Windows replies with 2203. */
++        static const uint8_t kA0_2203[] = {0xa0, 0x06, 0x00, 0xa6, 0x22, 0x03, 0x00, 0x01, 0x00, 0x84};
++        fp_dbg("got DA03, sending 2203");
++        (void)send_a0_wire(self, kA0_2203, sizeof(kA0_2203));
++      }
++      frame_free(&f);
++      goto on_idle;
++    }
++
++    b0_seen++;
++    fp_dbg("got B0 len=%u", (unsigned)f.declared_len);
++    /* Feed into OpenSSL BIO to keep state consistent if we need fallback. */
++    int bw = BIO_write(rbio, f.body, (int)f.declared_len);
++    if (bw != (int)f.declared_len) {
++      frame_free(&f);
++      return -1;
++    }
++
++    /* Manual decrypt first: this device often uses a non-standard record sequence number. */
++    if (keys && f.declared_len >= 5) {
++      const uint8_t *p = f.body;
++      size_t n = f.declared_len;
++      size_t off = 0;
++      while (off + 5 <= n) {
++        uint8_t ct = p[off + 0];
++        uint8_t ver[2] = {p[off + 1], p[off + 2]};
++        uint16_t rlen = (uint16_t)((p[off + 3] << 8) | p[off + 4]);
++        size_t total = 5u + (size_t)rlen;
++        if (off + total > n)
++          break;
++        if (ct == 0x17 && total >= 5 + 8 + 16) {
++          const uint8_t *cipher = p + off + 5;
++          size_t cipher_len = rlen;
++          uint64_t explicit_seq = 0;
++
++          if (cipher_len - 8 - 16 > out_cap) {
++            off += total;
++            continue;
++          }
++          for (guint i = 0; i < 8; i++)
++            explicit_seq = (explicit_seq << 8) | cipher[i];
++
++          /* Goodix uses the explicit GCM nonce as the TLS record sequence.
++           * Trying only 0..7 broke warm sessions after several captures. */
++          for (guint attempt = 0; attempt < 9; attempt++) {
++            uint64_t seq = attempt == 0 ? explicit_seq : attempt - 1;
++            size_t pt_len = 0;
++            if (attempt > 0 && seq == explicit_seq)
++              continue;
++            if (aes128gcm_tls12_decrypt(keys->client_write_key, keys->client_fixed_iv, seq, ct, ver,
++                                        cipher, cipher_len, out, &pt_len) == 0) {
++              fp_dbg("tls app_data decrypted with sequence=%" G_GUINT64_FORMAT, seq);
++              *out_len = pt_len;
++              frame_free(&f);
++              return 0;
++            }
++            if (aes128gcm_tls12_decrypt(keys->server_write_key, keys->server_fixed_iv, seq, ct, ver,
++                                        cipher, cipher_len, out, &pt_len) == 0) {
++              fp_dbg("tls app_data decrypted with server key sequence=%" G_GUINT64_FORMAT, seq);
++              *out_len = pt_len;
++              frame_free(&f);
++              return 0;
++            }
++          }
++        }
++        off += total;
++      }
++    }
++
++    frame_free(&f);
++
++    /* Fallback: OpenSSL record layer (may fail with bad mac). */
++    int nread = SSL_read(ssl, out, (int)out_cap);
++    if (nread > 0) {
++      *out_len = (size_t)nread;
++      return 0;
++    }
++    /* Keep waiting unless OpenSSL tells us it's fatal. */
++    int err = SSL_get_error(ssl, nread);
++    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
++      continue;
++    return -1;
++
++  on_idle:
++    idle_ticks++;
++    if ((idle_ticks % 3) == 0) {
++      /* Some firmware revisions don't always emit DA03; poke with 2203 occasionally. */
++      static const uint8_t kA0_2203[] = {0xa0, 0x06, 0x00, 0xa6, 0x22, 0x03, 0x00, 0x01, 0x00, 0x84};
++      fp_dbg("idle waiting for app_data (tick=%d), poking 2203", idle_ticks);
++      (void)send_a0_wire(self, kA0_2203, sizeof(kA0_2203));
++    }
++    if (idle_ticks > 30)
++      return -1;
++    (void)b0_seen;
++  }
++}
++
++static int frame_pump_after_capture(FpiDeviceGoodix5125 *self, RxState *rx) {
++  /*
++    Reverse engineered from traces/13_finger_scan_fields.csv (Goodix 27c6:5125):
++
++      after each B0 frame:
++        OUT 340f
++        IN  b003 ack for 34
++        IN  3411 status
++        OUT 3211 (cfg/continue)
++        IN  b003 ack for 32
++        IN  3211 status (optional)
++        OUT 2203 (only when another capture is wanted)
++        IN  b003 ack for 22
++  */
++  static const uint8_t kA0_340f_after_frame[] = {0xa0, 0x12, 0x00, 0xb2, 0x34, 0x0f, 0x00, 0x0a, 0x01, 0x80, 0xa0,
++                                                 0x80, 0xab, 0x80, 0x75, 0x80, 0x8e, 0x80, 0x8c, 0x80, 0x8f, 0xf3};
++  static const uint8_t kA0_3211_after_3411[] = {0xa0, 0x14, 0x00, 0xb4, 0x32, 0x11, 0x00, 0x08, 0x01, 0x80, 0xad, 0x80,
++                                                0xbf, 0x80, 0xa5, 0x80, 0xb6, 0x80, 0xa8, 0x80, 0xb7, 0x44, 0x1c, 0xd8};
++  gint64 started = g_get_monotonic_time();
++  int result;
++
++  fp_dbg("post-frame pump started");
++  if (send_a0_wire(self, kA0_340f_after_frame, sizeof(kA0_340f_after_frame)) < 0)
++    return -1;
++  result = wait_for_ack(self, rx, 0x34, 150);
++  fp_dbg("post-frame pump 340f ack=%d", result);
++  if (result < 0)
++    return -1;
++
++  result = wait_for_a0_cmd(self, rx, 0x34, 0x11, 100);
++  fp_dbg("post-frame pump 3411=%d", result);
++  if (result < 0)
++    return -1;
++
++  if (send_a0_wire(self, kA0_3211_after_3411, sizeof(kA0_3211_after_3411)) < 0)
++    return -1;
++  result = wait_for_ack(self, rx, 0x32, 150);
++  fp_dbg("post-frame pump 3211 ack=%d", result);
++  if (result < 0)
++    return -1;
++  result = wait_for_a0_cmd(self, rx, 0x32, 0x11, 200);
++  fp_dbg("post-frame pump 3211 status=%d", result);
++  if (result < 0)
++    return -1;
++
++  fp_dbg("post-frame pump finished in %.1f ms",
++         (g_get_monotonic_time() - started) / 1000.0);
++  return 0;
++}
++
++static int rearm_capture(FpiDeviceGoodix5125 *self, RxState *rx) {
++  static const uint8_t kA0_2203[] = {0xa0, 0x06, 0x00, 0xa6, 0x22, 0x03, 0x00, 0x01, 0x00, 0x84};
++  if (send_a0_wire(self, kA0_2203, sizeof(kA0_2203)) < 0)
++    return -1;
++  int ack = wait_for_ack(self, rx, 0x22, 150);
++  fp_dbg("capture rearmed, 2203 ack=%d", ack);
++  return ack < 0 ? -1 : 0;
++}
++
++static int request_calibration_frame(FpiDeviceGoodix5125 *self, RxState *rx) {
++  static const uint8_t kA0_2003[] = {
++    0xa0, 0x06, 0x00, 0xa6, 0x20, 0x03, 0x00, 0x01, 0x00, 0x86
++  };
++  if (send_a0_wire(self, kA0_2003, sizeof(kA0_2003)) < 0)
++    return -1;
++  int ack = wait_for_ack(self, rx, 0x20, 500);
++  fp_dbg("calibration capture requested, 2003 ack=%d", ack);
++  return ack < 0 ? -1 : 0;
++}
++
++static int hex2bin(uint8_t *out, size_t out_cap, const char *hex) {
++  size_t n = strlen(hex);
++  while (n > 0 && (hex[n - 1] == '\n' || hex[n - 1] == '\r' || hex[n - 1] == ' ' || hex[n - 1] == '\t'))
++    n--;
++  if ((n % 2) != 0)
++    return -1;
++  size_t bytes = n / 2;
++  if (bytes > out_cap)
++    return -1;
++  for (size_t i = 0; i < bytes; i++) {
++    char a = hex[i * 2 + 0];
++    char b = hex[i * 2 + 1];
++    int va = (a >= '0' && a <= '9') ? (a - '0') : (a >= 'a' && a <= 'f') ? (10 + a - 'a') : (a >= 'A' && a <= 'F') ? (10 + a - 'A') : -1;
++    int vb = (b >= '0' && b <= '9') ? (b - '0') : (b >= 'a' && b <= 'f') ? (10 + b - 'a') : (b >= 'A' && b <= 'F') ? (10 + b - 'A') : -1;
++    if (va < 0 || vb < 0)
++      return -1;
++    out[i] = (uint8_t)((va << 4) | vb);
++  }
++  return (int)bytes;
++}
++
++static const char *goodix5125_psk_path(void) {
++  const char *path = g_getenv("GOODIX5125_PSK_HEX_PATH");
++  if (!path || !path[0])
++    /* The installer grants the sandbox access to this private state path.
++     * Keeping it outside /var/lib/fprint is important: fprintd treats every
++     * direct child there as a username while checking duplicate prints. */
++    path = "/var/lib/libfprint/goodix5125-psk.hex";
++  return path;
++}
++
++static gboolean load_psk(FpiDeviceGoodix5125 *self, GError **error) {
++  const char *path = goodix5125_psk_path();
++  const char *load_path = path;
++  const char *configured_path = g_getenv("GOODIX5125_PSK_HEX_PATH");
++  g_autofree char *contents = NULL;
++  gsize len = 0;
++  g_autoptr(GError) local_error = NULL;
++  if (!g_file_get_contents(path, &contents, &len, &local_error)) {
++    /* Keep both development locations as read-only migration fallbacks. */
++    if ((!configured_path || !configured_path[0]) &&
++        g_error_matches(local_error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
++      load_path = "/var/lib/fprint/goodix5125-psk.hex";
++      g_clear_error(&local_error);
++      if (g_file_get_contents(load_path, &contents, &len, &local_error))
++        goto loaded;
++      if (g_error_matches(local_error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
++        load_path = "/etc/libfprint/goodix5125-psk.hex";
++        g_clear_error(&local_error);
++        if (g_file_get_contents(load_path, &contents, &len, &local_error))
++          goto loaded;
++      }
++    }
++    if (g_error_matches(local_error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
++      self->psk_len = 0;
++      fp_info("Goodix TLS PSK is not present at %s; provisioning is required", path);
++      return TRUE;
++    }
++    g_propagate_error(error, g_steal_pointer(&local_error));
++    return FALSE;
++  }
++loaded:
++  int n = hex2bin(self->psk, sizeof(self->psk), contents);
++  if (n != GOODIX5125_PSK_LEN) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                "Invalid PSK hex in %s: expected %d bytes", load_path,
++                GOODIX5125_PSK_LEN);
++    return FALSE;
++  }
++  self->psk_len = (size_t)n;
++  fp_info("loaded Goodix TLS PSK from %s (%zu bytes)", load_path, self->psk_len);
++  return TRUE;
++}
++
++static gboolean save_psk(const uint8_t psk[GOODIX5125_PSK_LEN], GError **error) {
++  static const char hex_digits[] = "0123456789abcdef";
++  const char *path = goodix5125_psk_path();
++  g_autofree char *directory = g_path_get_dirname(path);
++  g_autofree char *temporary = g_strdup_printf("%s.tmp.XXXXXX", path);
++  char encoded[GOODIX5125_PSK_LEN * 2 + 1];
++  int fd = -1;
++
++  for (size_t i = 0; i < GOODIX5125_PSK_LEN; i++) {
++    encoded[i * 2] = hex_digits[psk[i] >> 4];
++    encoded[i * 2 + 1] = hex_digits[psk[i] & 0x0f];
++  }
++  encoded[sizeof(encoded) - 1] = '\n';
++
++  if (g_mkdir_with_parents(directory, 0755) < 0) {
++    g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
++                "Could not create %s: %s", directory, g_strerror(errno));
++    return FALSE;
++  }
++  fd = g_mkstemp_full(temporary, O_RDWR | O_CLOEXEC, 0600);
++  if (fd < 0) {
++    g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
++                "Could not create temporary PSK file: %s", g_strerror(errno));
++    return FALSE;
++  }
++
++  size_t written = 0;
++  while (written < sizeof(encoded)) {
++    ssize_t count = write(fd, encoded + written, sizeof(encoded) - written);
++    if (count < 0 && errno == EINTR)
++      continue;
++    if (count <= 0) {
++      int saved_errno = errno ? errno : EIO;
++      close(fd);
++      g_unlink(temporary);
++      g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved_errno),
++                  "Could not write PSK file: %s", g_strerror(saved_errno));
++      return FALSE;
++    }
++    written += (size_t)count;
++  }
++  int sync_result = fsync(fd);
++  int sync_errno = errno;
++  int close_result = close(fd);
++  if (sync_result < 0 || close_result < 0) {
++    int saved_errno = sync_result < 0 ? sync_errno : errno;
++    g_unlink(temporary);
++    g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved_errno),
++                "Could not sync PSK file: %s", g_strerror(saved_errno));
++    return FALSE;
++  }
++  fd = -1;
++  if (g_rename(temporary, path) < 0 || g_chmod(path, 0600) < 0) {
++    int saved_errno = errno;
++    g_unlink(temporary);
++    g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved_errno),
++                "Could not install PSK file %s: %s", path, g_strerror(saved_errno));
++    return FALSE;
++  }
++  fp_info("saved provisioned Goodix TLS PSK to %s (mode 0600)", path);
++  return TRUE;
++}
++
++static int query_mcu_psk_hash(FpiDeviceGoodix5125 *self, RxState *rx,
++                              uint8_t hash[GOODIX5125_PSK_HASH_LEN]) {
++  static const uint8_t query[] = {
++    0xa0, 0x0c, 0x00, 0xac,
++    0xe4, 0x09, 0x00, 0x03, 0x00, 0x02, 0xbb, 0x00, 0x00, 0x00, 0x00, 0xfd,
++  };
++  struct GoodixFrame response;
++
++  if (send_a0_wire(self, query, sizeof(query)) < 0)
++    return -1;
++  if (wait_for_ack(self, rx, 0xe4, 1000) <= 0)
++    return -1;
++  if (wait_for_a0_cmd_frame(self, rx, 0xe4, 0x2a, 1000, &response) <= 0)
++    return -1;
++  if (response.declared_len < 45 ||
++      response.body[2] != 0x00 || response.body[3] != 0x00 ||
++      response.body[4] != 0x03 || response.body[5] != 0x00 ||
++      response.body[6] != 0x02 || response.body[7] != 0xbb ||
++      response.body[8] != GOODIX5125_PSK_HASH_LEN ||
++      response.body[9] != 0x00 || response.body[10] != 0x00 ||
++      response.body[11] != 0x00) {
++    frame_free(&response);
++    return -1;
++  }
++  memcpy(hash, response.body + 12, GOODIX5125_PSK_HASH_LEN);
++  frame_free(&response);
++  return 0;
++}
++
++static int write_mcu_psk(FpiDeviceGoodix5125 *self, RxState *rx,
++                         const uint8_t wrapped[GOODIX5125_PSK_WRAP_LEN]) {
++  static const char cache_marker[] = "GOODIX5125-LINUX-CACHE-V1";
++  uint8_t cache[GOODIX5125_HOST_CACHE_LEN];
++  uint8_t body[456];
++  uint8_t wire[4 + sizeof(body)];
++  size_t offset = 0;
++  uint8_t sum = 0;
++  struct GoodixFrame response;
++
++  if (RAND_bytes(cache, sizeof(cache)) != 1)
++    return -1;
++  memcpy(cache, cache_marker, sizeof(cache_marker) - 1);
++
++  body[offset++] = 0xe0;
++  body[offset++] = 0xc5;
++  body[offset++] = 0x01;
++  body[offset++] = 0x02;
++  body[offset++] = 0x00;
++  body[offset++] = 0x01;
++  body[offset++] = 0xbb;
++  body[offset++] = (uint8_t)GOODIX5125_HOST_CACHE_LEN;
++  body[offset++] = (uint8_t)(GOODIX5125_HOST_CACHE_LEN >> 8);
++  body[offset++] = 0x00;
++  body[offset++] = 0x00;
++  memcpy(body + offset, cache, sizeof(cache));
++  offset += sizeof(cache);
++  body[offset++] = 0x03;
++  body[offset++] = 0x00;
++  body[offset++] = 0x01;
++  body[offset++] = 0xbb;
++  body[offset++] = GOODIX5125_PSK_WRAP_LEN;
++  body[offset++] = 0x00;
++  body[offset++] = 0x00;
++  body[offset++] = 0x00;
++  memcpy(body + offset, wrapped, GOODIX5125_PSK_WRAP_LEN);
++  offset += GOODIX5125_PSK_WRAP_LEN;
++  body[offset++] = 0x00;
++  body[offset++] = 0x00;
++  if (offset + 1 != sizeof(body))
++    return -1;
++  for (size_t i = 0; i < offset; i++)
++    sum = (uint8_t)(sum + body[i]);
++  body[offset++] = (uint8_t)(0xaa - sum);
++
++  wire[0] = 0xa0;
++  wire[1] = (uint8_t)sizeof(body);
++  wire[2] = (uint8_t)(sizeof(body) >> 8);
++  wire[3] = goodix_sum(wire[0], sizeof(body));
++  memcpy(wire + 4, body, sizeof(body));
++
++  if (send_a0_wire(self, wire, sizeof(wire)) < 0)
++    return -1;
++  if (wait_for_ack(self, rx, 0xe0, 1500) <= 0)
++    return -1;
++  if (wait_for_a0_cmd_frame(self, rx, 0xe0, 0x03, 3000, &response) <= 0)
++    return -1;
++  if (response.declared_len < 6 || response.body[2] != 0x00 || response.body[3] != 0x00) {
++    frame_free(&response);
++    return -1;
++  }
++  frame_free(&response);
++  return 0;
++}
++
++static gboolean ensure_psk_synced(FpiDeviceGoodix5125 *self, RxState *rx,
++                                  GError **error) {
++  uint8_t sensor_hash[GOODIX5125_PSK_HASH_LEN];
++  uint8_t expected_hash[GOODIX5125_PSK_HASH_LEN];
++  uint8_t wrapped[GOODIX5125_PSK_WRAP_LEN];
++  uint8_t candidate[GOODIX5125_PSK_LEN];
++
++  if (query_mcu_psk_hash(self, rx, sensor_hash) < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                "Could not read the Goodix MCU PSK hash");
++    return FALSE;
++  }
++
++  if (self->psk_len == GOODIX5125_PSK_LEN &&
++      goodix5125_wrap_psk(self->psk, wrapped) == 0 &&
++      goodix5125_wrapped_hash(wrapped, expected_hash) == 0 &&
++      CRYPTO_memcmp(sensor_hash, expected_hash, sizeof(sensor_hash)) == 0) {
++    fp_info("Goodix MCU PSK matches the local key");
++    return TRUE;
++  }
++
++  if (!auto_provision_enabled()) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                "Goodix MCU PSK is missing or mismatched and automatic provisioning is disabled");
++    return FALSE;
++  }
++
++  fp_warn("Goodix MCU PSK is missing or mismatched; provisioning a new Linux-managed key");
++  if (RAND_bytes(candidate, sizeof(candidate)) != 1 ||
++      goodix5125_wrap_psk(candidate, wrapped) < 0 ||
++      goodix5125_wrapped_hash(wrapped, expected_hash) < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                "Could not generate the Goodix PSK provisioning payload");
++    OPENSSL_cleanse(candidate, sizeof(candidate));
++    return FALSE;
++  }
++  if (write_mcu_psk(self, rx, wrapped) < 0 ||
++      query_mcu_psk_hash(self, rx, sensor_hash) < 0 ||
++      CRYPTO_memcmp(sensor_hash, expected_hash, sizeof(sensor_hash)) != 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                "Goodix MCU did not confirm the provisioned PSK");
++    OPENSSL_cleanse(candidate, sizeof(candidate));
++    return FALSE;
++  }
++  if (!save_psk(candidate, error)) {
++    OPENSSL_cleanse(candidate, sizeof(candidate));
++    return FALSE;
++  }
++  memcpy(self->psk, candidate, sizeof(candidate));
++  self->psk_len = sizeof(candidate);
++  OPENSSL_cleanse(candidate, sizeof(candidate));
++  fp_info("Goodix MCU PSK provisioning completed and verified");
++  return TRUE;
++}
++
++static gboolean open_libusb_for_device(FpiDeviceGoodix5125 *self, FpDevice *dev, GError **error) {
++  if (libusb_init(&self->usb) != 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "libusb_init failed");
++    return FALSE;
++  }
++
++  GUsbDevice *gdev = fpi_device_get_usb_device(dev);
++  if (!gdev) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "No USB device");
++    return FALSE;
++  }
++  uint8_t bus = g_usb_device_get_bus(gdev);
++  uint8_t addr = g_usb_device_get_address(gdev);
++
++  libusb_device **list = NULL;
++  ssize_t cnt = libusb_get_device_list(self->usb, &list);
++  if (cnt < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "libusb_get_device_list failed");
++    return FALSE;
++  }
++  libusb_device *found = NULL;
++  for (ssize_t i = 0; i < cnt; i++) {
++    libusb_device *d = list[i];
++    if (libusb_get_bus_number(d) != bus || libusb_get_device_address(d) != addr)
++      continue;
++    struct libusb_device_descriptor dd;
++    if (libusb_get_device_descriptor(d, &dd) != 0)
++      continue;
++    if (dd.idVendor == GOODIX_VID && dd.idProduct == GOODIX_PID) {
++      found = d;
++      break;
++    }
++  }
++  if (!found) {
++    libusb_free_device_list(list, 1);
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "Could not locate libusb device for %02x:%02x",
++                bus, addr);
++    return FALSE;
++  }
++  int rc = libusb_open(found, &self->h);
++  libusb_free_device_list(list, 1);
++  if (rc != 0 || !self->h) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "libusb_open failed");
++    return FALSE;
++  }
++
++  (void)libusb_set_auto_detach_kernel_driver(self->h, 1);
++  (void)libusb_set_configuration(self->h, 1);
++
++  // Detach and claim interfaces.
++  for (int iface = 0; iface <= 1; iface++) {
++    if (libusb_kernel_driver_active(self->h, iface) == 1)
++      (void)libusb_detach_kernel_driver(self->h, iface);
++    if (libusb_claim_interface(self->h, iface) != 0) {
++      g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "Failed to claim USB interface %d", iface);
++      libusb_close(self->h);
++      self->h = NULL;
++      return FALSE;
++    }
++  }
++  return TRUE;
++}
++
++static void goodix5125_session_deinit(FpiDeviceGoodix5125 *self, Goodix5125Session *s);
++static gboolean goodix5125_session_init(FpiDeviceGoodix5125 *self, Goodix5125Session *s, GError **error);
++
++static void close_libusb(FpiDeviceGoodix5125 *self) {
++  if (self->sess) {
++    goodix5125_session_deinit(self, self->sess);
++    g_free(self->sess);
++    self->sess = NULL;
++    self->sess_ready = FALSE;
++  }
++  if (self->has_pending_b0) {
++    frame_free(&self->pending_b0);
++    self->has_pending_b0 = FALSE;
++  }
++  if (self->h) {
++    (void)libusb_release_interface(self->h, 0);
++    (void)libusb_release_interface(self->h, 1);
++    libusb_close(self->h);
++    self->h = NULL;
++  }
++  if (self->usb) {
++    libusb_exit(self->usb);
++    self->usb = NULL;
++  }
++}
++
++typedef struct Goodix5125Session {
++  SSL_CTX *ctx;
++  SSL *ssl;
++  struct TlsKeys12 keys;
++  gboolean have_keys;
++  gboolean have_calibration;
++  guint16 calibration[GOODIX5125_IMAGE_PIXELS];
++  RxState rx;
++} Goodix5125Session;
++
++static void goodix5125_session_deinit(FpiDeviceGoodix5125 *self, Goodix5125Session *s) {
++  if (!s)
++    return;
++  if (s->ssl) {
++    SSL_free(s->ssl);
++    s->ssl = NULL;
++  }
++  if (s->ctx) {
++    SSL_CTX_free(s->ctx);
++    s->ctx = NULL;
++  }
++  g_free(s->rx.buf);
++  s->rx.buf = NULL;
++  s->rx.len = 0;
++  s->rx.cap = 0;
++  s->have_keys = FALSE;
++  s->have_calibration = FALSE;
++  OPENSSL_cleanse(s->calibration, sizeof(s->calibration));
++  if (self && self->has_pending_b0) {
++    frame_free(&self->pending_b0);
++    self->has_pending_b0 = FALSE;
++  }
++}
++
++static void goodix5125_session_prepare(FpiDeviceGoodix5125 *self, Goodix5125Session *s) {
++  if (!self || !s)
++    return;
++  if (self->has_pending_b0) {
++    frame_free(&self->pending_b0);
++    self->has_pending_b0 = FALSE;
++  }
++  /* Use only before reusing an already-active session.  Calling this directly
++   * after session_init used to discard the clean type-0x20 calibration B0
++   * produced by the final 2003 command. */
++  s->rx.len = 0;
++}
++
++static gboolean goodix5125_ensure_session(FpiDeviceGoodix5125 *self, GError **error) {
++  if (!self)
++    return FALSE;
++  if (self->sess_ready)
++    return TRUE;
++  if (!self->sess) {
++    self->sess = g_new0(Goodix5125Session, 1);
++    if (!self->sess)
++      return FALSE;
++  }
++  if (!goodix5125_session_init(self, self->sess, error)) {
++    g_free(self->sess);
++    self->sess = NULL;
++    return FALSE;
++  }
++  self->sess_ready = TRUE;
++  return TRUE;
++}
++
++static void goodix5125_drop_cached_session(FpiDeviceGoodix5125 *self) {
++  if (self->sess) {
++    goodix5125_session_deinit(self, self->sess);
++    g_free(self->sess);
++    self->sess = NULL;
++  }
++  self->sess_ready = FALSE;
++}
++
++static gboolean goodix5125_session_init(FpiDeviceGoodix5125 *self, Goodix5125Session *s, GError **error) {
++  gint64 init_started = g_get_monotonic_time();
++  memset(s, 0, sizeof(*s));
++
++  if (self->has_pending_b0) {
++    frame_free(&self->pending_b0);
++    self->has_pending_b0 = FALSE;
++  }
++
++  /* The device can get stuck between runs; a reset makes init more reproducible. */
++  {
++    const char *do_reset = g_getenv("GOODIX5125_RESET");
++    if (!do_reset || do_reset[0] != '0') {
++      int r = libusb_reset_device(self->h);
++      if (r != 0)
++        fp_dbg("libusb_reset_device rc=%d", r);
++      else
++        fp_dbg("usb reset ok");
++    }
++  }
++
++  /* Frames 0..8 bring up the command channel.  The original script then read
++   * the Windows host-cache (frame 9) and PSK hash (frame 10).  Linux owns its
++   * PSK file, so query the hash directly and provision when it is absent or
++   * stale, then resume with frame 11. */
++  fp_dbg("running pre-tls command-channel script (9 frames)");
++  if (run_a0_script(self, &s->rx, goodix01_pre_tls_frames, 9) < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "pre-tls init script failed");
++    return FALSE;
++  }
++  if (!ensure_psk_synced(self, &s->rx, error))
++    return FALSE;
++  fp_dbg("running remaining pre-tls script (%zu frames)",
++         (size_t)goodix01_pre_tls_frames_count - 11);
++  if (run_a0_script(self, &s->rx, goodix01_pre_tls_frames + 11,
++                    goodix01_pre_tls_frames_count - 11) < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "pre-tls init script failed");
++    return FALSE;
++  }
++  fp_info("pre-tls script finished in %.1f ms",
++          (g_get_monotonic_time() - init_started) / 1000.0);
++
++  OPENSSL_init_ssl(0, NULL);
++  s->ctx = SSL_CTX_new(TLS_server_method());
++  if (!s->ctx) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "SSL_CTX_new failed");
++    return FALSE;
++  }
++  SSL_CTX_set_min_proto_version(s->ctx, TLS1_2_VERSION);
++  SSL_CTX_set_max_proto_version(s->ctx, TLS1_2_VERSION);
++  if (SSL_CTX_set_cipher_list(
++          s->ctx,
++          "PSK-AES128-GCM-SHA256:"
++          "PSK-AES256-GCM-SHA384:"
++          "PSK-AES128-CBC-SHA256:"
++          "PSK-AES256-CBC-SHA384:"
++          "ECDHE-PSK-AES128-CBC-SHA256:"
++          "ECDHE-PSK-AES256-CBC-SHA384") != 1) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "SSL_CTX_set_cipher_list failed");
++    return FALSE;
++  }
++  SSL_CTX_set_psk_server_callback(s->ctx, psk_cb);
++  SSL_CTX_set_options(s->ctx, SSL_OP_NO_TICKET);
++  SSL_CTX_set_info_callback(s->ctx, ssl_info_cb);
++
++  s->ssl = SSL_new(s->ctx);
++  if (!s->ssl) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "SSL_new failed");
++    return FALSE;
++  }
++  if (goodix5125_ssl_ex_index < 0 ||
++      SSL_set_ex_data(s->ssl, goodix5125_ssl_ex_index, self) != 1) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                "Could not attach Goodix TLS session data");
++    return FALSE;
++  }
++
++  BIO *rbio = BIO_new(BIO_s_mem());
++  BIO *wbio = BIO_new(BIO_s_mem());
++  SSL_set_bio(s->ssl, rbio, wbio);
++  SSL_set_accept_state(s->ssl);
++
++  if (tls_handshake_pump(self, &s->rx, s->ssl) < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "TLS handshake pump failed");
++    return FALSE;
++  }
++  fp_dbg("tls handshake done");
++
++  if (!derive_tls_keys(s->ssl, &s->keys, error))
++    return FALSE;
++  s->have_keys = TRUE;
++
++  fp_dbg("running post-tls script (%zu frames)", (size_t)goodix01_post_tls_frames_count);
++  if (run_a0_script(self, &s->rx, goodix01_post_tls_frames, goodix01_post_tls_frames_count) < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "post-tls init script failed");
++    return FALSE;
++  }
++
++  /* Scanmode tweak observed in traces. */
++  static const uint8_t kA0_AF06_SCANMODE[] = {0xa0, 0x09, 0x00, 0xa9, 0xaf, 0x06, 0x00, 0x55, 0x80, 0xe5, 0x00, 0x00, 0x3c};
++  (void)send_a0_wire(self, kA0_AF06_SCANMODE, sizeof(kA0_AF06_SCANMODE));
++  (void)wait_for_a0_cmd(self, &s->rx, 0xae, 0x11, 3000);
++  fp_dbg("scan mode set");
++
++  return TRUE;
++}
++
++static gboolean goodix5125_capture_start(FpiDeviceGoodix5125 *self, Goodix5125Session *s, GError **error) {
++  static const uint8_t kA0_3211_start[] = {0xa0, 0x14, 0x00, 0xb4, 0x32, 0x11, 0x00, 0x08, 0x01, 0x80, 0x91, 0x80,
++                                          0x9d, 0x80, 0x8e, 0x80, 0xa0, 0x80, 0x97, 0x80, 0xa8, 0xe5, 0x04, 0xda};
++  static const uint8_t kA0_3211_cfg2[] = {0xa0, 0x14, 0x00, 0xb4, 0x32, 0x11, 0x00, 0x08, 0x01, 0x80, 0xaf, 0x80,
++                                         0xbf, 0x80, 0xa5, 0x80, 0xb5, 0x80, 0xa8, 0x80, 0xb6, 0x03, 0x05, 0x30};
++  static const uint8_t kA0_2203[] = {0xa0, 0x06, 0x00, 0xa6, 0x22, 0x03, 0x00, 0x01, 0x00, 0x84};
++
++  if (send_a0_wire(self, kA0_3211_start, sizeof(kA0_3211_start)) < 0)
++    goto fail;
++  if (send_a0_wire(self, kA0_3211_cfg2, sizeof(kA0_3211_cfg2)) < 0)
++    goto fail;
++  if (send_a0_wire(self, kA0_2203, sizeof(kA0_2203)) < 0)
++    goto fail;
++  fp_dbg("capture started (3211/2203 sent)");
++  return TRUE;
++
++fail:
++  g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "Failed to start capture");
++  return FALSE;
++}
++
++static gboolean goodix5125_capture_read(FpiDeviceGoodix5125 *self, Goodix5125Session *s,
++                                        GCancellable *cancellable,
++                                        uint8_t out_plain[GOODIX5125_PLAINTEXT_LEN], GError **error) {
++  uint8_t plain[8192];
++  size_t plain_len = 0;
++  if (tls_read_app_frame(self, cancellable, &s->rx, s->ssl, s->have_keys ? &s->keys : NULL, plain, sizeof(plain), &plain_len) < 0) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "No frame data from sensor");
++    return FALSE;
++  }
++  if (plain_len != GOODIX5125_PLAINTEXT_LEN) {
++    g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "Unexpected plaintext length %zu", plain_len);
++    return FALSE;
++  }
++  memcpy(out_plain, plain, GOODIX5125_PLAINTEXT_LEN);
++  return TRUE;
++}
++
++static gboolean
++goodix5125_capture_image (FpiDeviceGoodix5125  *self,
++                          Goodix5125Session    *session,
++                          GCancellable         *cancellable,
++                          guint8                image[GOODIX5125_IMAGE_PIXELS],
++                          Goodix5125ImageStats *stats,
++                          GError              **error)
++{
++  guint8 plaintext[GOODIX5125_PLAINTEXT_LEN];
++  guint16 raw[GOODIX5125_IMAGE_PIXELS];
++
++  if (!goodix5125_capture_read (self, session, cancellable, plaintext, error))
++    return FALSE;
++  if (!goodix5125_decode_image_raw (plaintext, sizeof (plaintext),
++                                    raw, image, stats))
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                   "Malformed ChicagoHS image frame");
++      return FALSE;
++    }
++
++  /* The post-TLS 2003 command returns a clean type-0x20 frame before normal
++   * 0x22 captures.  Windows retains that no-finger response as the
++   * ChicagoHS calibration image.  Discarding it was the main preprocessing
++   * error in the early Linux driver: generic per-frame normalization kept
++   * fixed sensor response and made two placements unnecessarily dissimilar. */
++  if (!stats->likely_finger &&
++      stats->packet_type == 0x20 &&
++      stats->percentile_01 >= 128 &&
++      stats->percentile_99 <= 3967 &&
++      stats->mean_edge < 14.0 &&
++      stats->strong_edge_fraction < 0.07)
++    {
++      memcpy (session->calibration, raw, sizeof(session->calibration));
++      session->have_calibration = TRUE;
++      stats->calibration_captured = TRUE;
++      fp_info ("ChicagoHS no-finger calibration captured range=%u..%u",
++               stats->percentile_01, stats->percentile_99);
++    }
++  else if (stats->likely_finger && session->have_calibration)
++    {
++      goodix5125_flatfield_image (raw, session->calibration, image);
++      fp_dbg ("ChicagoHS flat-field correction applied");
++    }
++  else if (stats->likely_finger)
++    {
++      /* Never turn the initial type-0x20 frame into an enrollment sample when
++       * the user touched too early.  Raw-normalized captures happened to match
++       * some placements and fail others, which made verification look random. */
++      stats->calibration_obstructed = TRUE;
++      stats->likely_finger = FALSE;
++      fp_warn ("ChicagoHS calibration obstructed by finger; frame rejected");
++    }
++
++  fp_info ("ChicagoHS frame type=0x%02x range=%u..%u edge=%.2f strong=%.3f finger=%d calibration=%d captured=%d obstructed=%d",
++           stats->packet_type, stats->percentile_01, stats->percentile_99,
++           stats->mean_edge, stats->strong_edge_fraction,
++           stats->likely_finger, session->have_calibration,
++           stats->calibration_captured,
++           stats->calibration_obstructed);
++  return TRUE;
++}
++
++static void gx_open(FpDevice *dev) {
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(dev);
++  g_autoptr(GError) error = NULL;
++  self->cancel = FALSE;
++  self->keepalive = keepalive_enabled();
++  self->has_pending_b0 = FALSE;
++
++  /* If keepalive is enabled and we already have an open handle, keep it. */
++  if (self->keepalive && self->h) {
++    if (self->psk_len == 0 && !load_psk(self, &error)) {
++      fpi_device_open_complete(dev, g_steal_pointer(&error));
++      return;
++    }
++    fpi_device_open_complete(dev, NULL);
++    return;
++  }
++
++  self->psk_len = 0;
++  if (!load_psk(self, &error)) {
++    fpi_device_open_complete(dev, g_steal_pointer(&error));
++    return;
++  }
++  if (!open_libusb_for_device(self, dev, &error)) {
++    close_libusb(self);
++    fpi_device_open_complete(dev, g_steal_pointer(&error));
++    return;
++  }
++  fpi_device_open_complete(dev, NULL);
++}
++
++typedef struct {
++  FpDevice *dev;
++} CloseCtx;
++
++static gboolean close_poll_cb(gpointer user_data) {
++  CloseCtx *c = (CloseCtx *)user_data;
++  FpiDeviceGoodix5125 *s = FPI_DEVICE_GOODIX5125(c->dev);
++  if (g_atomic_int_get(&s->worker_count) != 0)
++    return G_SOURCE_CONTINUE;
++  if (s->close_poll_id != 0)
++    s->close_poll_id = 0;
++  if (!s->keepalive) {
++    close_libusb(s);
++  }
++  fpi_device_close_complete(c->dev, NULL);
++  g_object_unref(c->dev);
++  g_free(c);
++  return G_SOURCE_REMOVE;
++}
++
++static void gx_close(FpDevice *dev) {
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(dev);
++  self->cancel = TRUE;
++  /* libfprint allows async close: complete only after workers have stopped. */
++  if (self->close_poll_id != 0)
++    return;
++
++  if (g_atomic_int_get(&self->worker_count) == 0) {
++    if (!self->keepalive) {
++      close_libusb(self);
++    }
++    fpi_device_close_complete(dev, NULL);
++    return;
++  }
++
++  CloseCtx *ctx = g_new0(CloseCtx, 1);
++  ctx->dev = g_object_ref(dev);
++  self->close_poll_id = g_timeout_add(50, close_poll_cb, ctx);
++}
++
++typedef struct {
++  FpDevice *dev;
++  int completed;
++  GError *error;
++} EnrollProgressCtx;
++
++typedef struct {
++  FpDevice *dev;
++  FpFingerStatusFlags add;
++  FpFingerStatusFlags remove;
++} FingerStatusCtx;
++
++static gboolean finger_status_cb(gpointer user_data) {
++  FingerStatusCtx *ctx = user_data;
++  fpi_device_report_finger_status_changes(ctx->dev, ctx->add, ctx->remove);
++  g_object_unref(ctx->dev);
++  g_free(ctx);
++  return G_SOURCE_REMOVE;
++}
++
++/* g_main_context_invoke() may call the function synchronously when it can
++ * acquire an otherwise idle context.  These callbacks enter libfprint and
++ * therefore must never run in the synchronous USB worker.  Attaching an idle
++ * source guarantees that the callback is dispatched by the daemon's main
++ * loop instead. */
++static void queue_main_context(GSourceFunc callback, gpointer user_data) {
++  GSource *source = g_idle_source_new();
++  /* Keep progress/finger events ordered ahead of the GTask completion source,
++   * which also uses the default priority. */
++  g_source_set_priority(source, G_PRIORITY_DEFAULT);
++  g_source_set_callback(source, callback, user_data, NULL);
++  g_source_attach(source, g_main_context_default());
++  g_source_unref(source);
++}
++
++static void report_finger_status_async(FpDevice *dev, FpFingerStatusFlags add, FpFingerStatusFlags remove) {
++  FingerStatusCtx *ctx = g_new0(FingerStatusCtx, 1);
++  ctx->dev = g_object_ref(dev);
++  ctx->add = add;
++  ctx->remove = remove;
++  queue_main_context(finger_status_cb, ctx);
++}
++
++static gboolean
++operation_delay (FpiDeviceGoodix5125 *self,
++                 GCancellable        *cancellable,
++                 guint                delay_ms,
++                 GError             **error)
++{
++  guint ticks = (delay_ms + 99) / 100;
++  for (guint tick = 0; tick < ticks; tick++)
++    {
++      if (self->cancel ||
++          (cancellable && g_cancellable_is_cancelled(cancellable)))
++        {
++          g_set_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
++          return FALSE;
++        }
++      g_usleep(100 * 1000);
++    }
++  return TRUE;
++}
++
++static gboolean enroll_progress_cb(gpointer user_data) {
++  EnrollProgressCtx *ctx = user_data;
++  /* fpi_device_enroll_progress() takes full ownership of the error.  Passing
++   * the pointer and then clearing it here caused a delayed heap double-free
++   * after a few remove-and-retry events. */
++  fpi_device_enroll_progress(ctx->dev, ctx->completed, NULL,
++                             g_steal_pointer(&ctx->error));
++  g_object_unref(ctx->dev);
++  g_free(ctx);
++  return G_SOURCE_REMOVE;
++}
++
++typedef struct {
++  int stages;
++} EnrollTaskData;
++
++static void enroll_worker(GTask *task, gpointer source_object, gpointer task_data, GCancellable *cancellable) {
++  const EnrollTaskData *enroll_data = task_data;
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(source_object);
++  FpDevice *dev = FP_DEVICE(self);
++
++  g_autoptr(GError) error = NULL;
++  g_autoptr(GBytes) last_template = NULL;
++  Goodix5125Session sess_local;
++  Goodix5125Session *sess = &sess_local;
++
++  if (!experimental_match_enabled()) {
++    g_task_return_new_error(task, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED,
++                            "Goodix matcher enrollment is disabled until negative live tests pass");
++    return;
++  }
++
++  g_atomic_int_inc(&self->worker_count);
++
++  if (self->keepalive) {
++    if (self->sess_ready)
++      goodix5125_session_prepare(self, self->sess);
++    if (!goodix5125_ensure_session(self, &error))
++      goto out_error;
++    sess = self->sess;
++  } else {
++    if (!goodix5125_session_init(self, sess, &error))
++      goto out_error;
++  }
++
++  if (sess->have_calibration)
++    {
++      /* On a reused session, show the first blue placement instruction for
++       * the full lead time before enabling 2203 capture. */
++      report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED,
++                                 FP_FINGER_STATUS_NONE);
++      if (!operation_delay(self, cancellable,
++                           enroll_reposition_pause_ms(), &error))
++        goto out_error;
++    }
++  if (!goodix5125_capture_start(self, sess, &error))
++    goto out_error;
++
++  GVariantBuilder b;
++  g_variant_builder_init(&b, G_VARIANT_TYPE("aay"));
++
++  int stages = enroll_data->stages;
++  int completed = 0;
++  /* A fresh session first has to consume the no-finger type-0x20 frame.  Its
++   * first blue lead time is emitted only after that calibration is stored. */
++  while (completed < stages) {
++    if (g_cancellable_is_cancelled(cancellable) || self->cancel) {
++      g_set_error(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
++      break;
++    }
++
++    guint8 image[GOODIX5125_IMAGE_PIXELS];
++    Goodix5125ImageStats image_stats;
++    if (!goodix5125_capture_image(self, sess, cancellable, image, &image_stats, &error)) {
++      /* Retryable user error: report and try again without advancing stage. */
++      g_clear_error(&error);
++      EnrollProgressCtx *p = g_new0(EnrollProgressCtx, 1);
++      p->dev = g_object_ref(dev);
++      p->completed = completed;
++      p->error = fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER);
++      queue_main_context(enroll_progress_cb, p);
++      report_finger_status_async(dev, FP_FINGER_STATUS_NONE, FP_FINGER_STATUS_PRESENT);
++      report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED, FP_FINGER_STATUS_NONE);
++      continue;
++    }
++
++    if (!image_stats.likely_finger) {
++      fp_warn("rejecting low-quality/empty enrollment frame before matcher");
++      if (image_stats.calibration_obstructed) {
++        report_finger_status_async(dev, FP_FINGER_STATUS_PRESENT,
++                                   FP_FINGER_STATUS_NEEDED);
++        g_usleep(800 * 1000);
++      }
++      if (frame_pump_after_capture(self, &sess->rx) < 0) {
++        g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                    "Device did not accept calibration/empty-frame pump");
++        break;
++      }
++      if (!image_stats.calibration_captured) {
++        EnrollProgressCtx *p = g_new0(EnrollProgressCtx, 1);
++        p->dev = g_object_ref(dev);
++        p->completed = completed;
++        p->error = fpi_device_retry_new(image_stats.calibration_obstructed
++                                          ? FP_DEVICE_RETRY_REMOVE_FINGER
++                                          : FP_DEVICE_RETRY_TOO_SHORT);
++        queue_main_context(enroll_progress_cb, p);
++      }
++      if (!sess->have_calibration) {
++        if (request_calibration_frame(self, &sess->rx) < 0) {
++          g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                      "Device did not request another calibration frame");
++          break;
++        }
++      } else {
++        /* The blue placement instruction is visible while capture remains
++         * disarmed.  Enable the sensor only after the full lead time. */
++        report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED,
++                                   FP_FINGER_STATUS_PRESENT);
++        if (!operation_delay(self, cancellable,
++                             enroll_reposition_pause_ms(), &error))
++          break;
++        if (rearm_capture(self, &sess->rx) < 0) {
++          g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                      "Device did not rearm image capture");
++          break;
++        }
++      }
++      continue;
++    }
++
++    uint8_t *tmpl = NULL;
++    size_t tmpl_len = 0;
++    if (goodix_sigfm_compute_template(image, GOODIX5125_IMAGE_WIDTH,
++                                      GOODIX5125_IMAGE_HEIGHT,
++                                      &tmpl, &tmpl_len) != 0) {
++      g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "sigfm template failed");
++      break;
++    }
++
++    if (last_template != NULL) {
++      gsize last_len = 0;
++      const guint8 *last_data = g_bytes_get_data(last_template, &last_len);
++      double duplicate_score = goodix_sigfm_match_templates(tmpl, tmpl_len,
++                                                            last_data, last_len);
++      fp_dbg("enroll adjacent-template score=%.1f", duplicate_score);
++      if (duplicate_score >= 80.0) {
++        fp_warn("rejecting duplicate enrollment position (score=%.1f)", duplicate_score);
++        goodix_sigfm_free(tmpl);
++        if (frame_pump_after_capture(self, &sess->rx) < 0) {
++          g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                      "Device did not accept duplicate-frame pump");
++          break;
++        }
++        EnrollProgressCtx *p = g_new0(EnrollProgressCtx, 1);
++        p->dev = g_object_ref(dev);
++        p->completed = completed;
++        p->error = fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER);
++        queue_main_context(enroll_progress_cb, p);
++        report_finger_status_async(dev, FP_FINGER_STATUS_PRESENT, FP_FINGER_STATUS_NEEDED);
++        if (!operation_delay(self, cancellable, 800, &error))
++          break;
++        report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED,
++                                   FP_FINGER_STATUS_PRESENT);
++        if (!operation_delay(self, cancellable,
++                             enroll_reposition_pause_ms(), &error))
++          break;
++        if (rearm_capture(self, &sess->rx) < 0) {
++          g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                      "Device did not rearm after duplicate frame");
++          break;
++        }
++        continue;
++      }
++    }
++
++    g_autofree guint8 *serialized = g_malloc(sizeof(goodix5125_template_prefix) + tmpl_len);
++    memcpy(serialized, goodix5125_template_prefix, sizeof(goodix5125_template_prefix));
++    memcpy(serialized + sizeof(goodix5125_template_prefix), tmpl, tmpl_len);
++    GVariant *bytes = g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, serialized,
++                                                sizeof(goodix5125_template_prefix) + tmpl_len, 1);
++    g_variant_builder_add_value(&b, bytes);
++    g_clear_pointer(&last_template, g_bytes_unref);
++    last_template = g_bytes_new(tmpl, tmpl_len);
++    goodix_sigfm_free(tmpl);
++
++    if (frame_pump_after_capture(self, &sess->rx) < 0) {
++      g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL, "Device did not accept frame pump");
++      break;
++    }
++
++    /* First show a short orange removal state.  The blue placement state is
++     * emitted below while the sensor is still disarmed. */
++    report_finger_status_async(dev, FP_FINGER_STATUS_PRESENT, FP_FINGER_STATUS_NEEDED);
++
++    EnrollProgressCtx *p = g_new0(EnrollProgressCtx, 1);
++    p->dev = g_object_ref(dev);
++    p->completed = completed + 1;
++    p->error = NULL;
++    queue_main_context(enroll_progress_cb, p);
++
++    completed++;
++    if (completed < stages) {
++      if (!operation_delay(self, cancellable, 800, &error))
++        break;
++      report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED,
++                                 FP_FINGER_STATUS_PRESENT);
++      if (!operation_delay(self, cancellable,
++                           enroll_reposition_pause_ms(), &error))
++        break;
++      if (rearm_capture(self, &sess->rx) < 0) {
++        g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                    "Device did not rearm capture");
++        break;
++      }
++    }
++  }
++
++  if (error) {
++    goto out_error;
++  }
++
++  GVariant *data = g_variant_ref_sink(g_variant_builder_end(&b));
++  if (!self->keepalive) {
++    goodix5125_session_deinit(self, sess);
++  }
++  g_task_return_pointer(task, data, (GDestroyNotify)g_variant_unref);
++  g_atomic_int_add(&self->worker_count, -1);
++  return;
++
++out_error:
++  g_task_return_error(task, g_steal_pointer(&error));
++  if (self->keepalive) {
++    goodix5125_drop_cached_session(self);
++  } else {
++    goodix5125_session_deinit(self, sess);
++  }
++  g_atomic_int_add(&self->worker_count, -1);
++}
++
++static void gx_enroll_done(GObject *source_object, GAsyncResult *res, gpointer user_data) {
++  (void)user_data;
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(source_object);
++  FpDevice *dev = FP_DEVICE(self);
++  g_autoptr(GError) error = NULL;
++
++  g_autoptr(GVariant) data = g_task_propagate_pointer(G_TASK(res), &error);
++  if (error) {
++    fpi_device_enroll_complete(dev, NULL, g_steal_pointer(&error));
++    return;
++  }
++
++  /* FpPrint is owned and inspected by libfprint's main context.  Do not touch
++   * it from the synchronous USB worker thread. */
++  FpPrint *print = NULL;
++  fpi_device_get_enroll_data(dev, &print);
++  fpi_print_set_type(print, FPI_PRINT_RAW);
++  g_object_set(print, "fpi-data", data, NULL);
++  /* enroll_complete takes ownership, while get_enroll_data returns a borrowed
++   * pointer.  Hand it an explicit reference. */
++  fpi_device_enroll_complete(dev, g_object_ref(print), NULL);
++}
++
++static void gx_enroll(FpDevice *dev) {
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(dev);
++  GCancellable *cancellable = fpi_device_get_cancellable(dev);
++  g_autoptr(GTask) task = g_task_new(self, cancellable, gx_enroll_done, NULL);
++  g_task_set_priority(task, G_PRIORITY_DEFAULT_IDLE);
++  EnrollTaskData *data = g_new0(EnrollTaskData, 1);
++  data->stages = fp_device_get_nr_enroll_stages(dev);
++  g_task_set_task_data(task, data, g_free);
++  g_task_run_in_thread(task, enroll_worker);
++}
++
++typedef struct {
++  double score;
++  gboolean match;
++} VerifyResult;
++
++typedef struct {
++  GVariant *print_data;
++} VerifyTaskData;
++
++static void verify_task_data_free(gpointer user_data) {
++  VerifyTaskData *data = user_data;
++  g_clear_pointer(&data->print_data, g_variant_unref);
++  g_free(data);
++}
++
++static double goodix5125_match_threshold(void) {
++  const char *v = g_getenv("GOODIX5125_MATCH_THRESHOLD");
++  if (v && v[0]) {
++    double t = g_ascii_strtod(v, NULL);
++    if (t >= 20.0)
++      return t;
++    /* Permit a deliberately weak threshold only in the attended runtime GUI
++     * test.  The persistent service configuration never sets this flag. */
++    const char *allow_low = g_getenv("GOODIX5125_ALLOW_LOW_THRESHOLD");
++    if (t >= 5.0 && allow_low && g_strcmp0(allow_low, "1") == 0) {
++      fp_warn("using unsafe attended-test Goodix match threshold %.1f", t);
++      return t;
++    }
++    if (t > 0.0)
++      fp_warn("ignoring unsafe Goodix match threshold %.1f", t);
++  }
++  return 20.0;
++}
++
++static gboolean
++goodix5125_score_candidate (const guint8  image[GOODIX5125_IMAGE_PIXELS],
++                            GVariant     *data,
++                            gdouble      *best_out,
++                            guint        *best_template_out,
++                            guint        *n_templates_out,
++                            GError      **error)
++{
++  uint8_t *candidate = NULL;
++  size_t candidate_len = 0;
++  gdouble best = 0.0;
++  guint best_template = G_MAXUINT;
++  guint n_templates = 0;
++
++  if (!data || !g_variant_is_of_type(data, G_VARIANT_TYPE("aay")))
++    {
++      g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                  "Missing enrollment data");
++      return FALSE;
++    }
++  if (goodix_sigfm_compute_template(image, GOODIX5125_IMAGE_WIDTH,
++                                    GOODIX5125_IMAGE_HEIGHT,
++                                    &candidate, &candidate_len) != 0)
++    {
++      g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                  "sigfm template failed");
++      return FALSE;
++    }
++
++  GVariantIter it;
++  g_variant_iter_init(&it, data);
++  GVariant *child = NULL;
++  while ((child = g_variant_iter_next_value(&it)) != NULL)
++    {
++      gsize serialized_len = 0;
++      const guint8 *serialized = g_variant_get_fixed_array(child,
++                                                            &serialized_len, 1);
++      const guint8 *payload = NULL;
++      gsize payload_len = 0;
++      if (goodix5125_template_payload(serialized, serialized_len,
++                                      &payload, &payload_len))
++        {
++          gdouble score = goodix_sigfm_match_templates(candidate, candidate_len,
++                                                       payload, payload_len);
++          if (score > best)
++            {
++              best = score;
++              best_template = n_templates;
++            }
++          n_templates++;
++        }
++      g_variant_unref(child);
++    }
++  goodix_sigfm_free(candidate);
++
++  if (n_templates == 0)
++    {
++      g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                  "Enrollment uses an obsolete Goodix image format");
++      return FALSE;
++    }
++  *best_out = best;
++  *best_template_out = best_template;
++  *n_templates_out = n_templates;
++  return TRUE;
++}
++
++static void verify_worker(GTask *task, gpointer source_object, gpointer task_data, GCancellable *cancellable) {
++  const VerifyTaskData *verify_data = task_data;
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(source_object);
++  FpDevice *dev = FP_DEVICE(self);
++  g_autoptr(GError) error = NULL;
++
++  if (!experimental_match_enabled()) {
++    fp_warn("refusing Goodix matcher verification until negative live tests pass");
++    g_task_return_new_error(task, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED,
++                            "Goodix matcher verification is disabled until negative live tests pass");
++    return;
++  }
++
++  g_atomic_int_inc(&self->worker_count);
++
++  Goodix5125Session sess_local;
++  Goodix5125Session *sess = &sess_local;
++  if (self->keepalive) {
++    if (self->sess_ready)
++      goodix5125_session_prepare(self, self->sess);
++    if (!goodix5125_ensure_session(self, &error))
++      goto out_error;
++    sess = self->sess;
++  } else {
++    if (!goodix5125_session_init(self, sess, &error))
++      goto out_error;
++  }
++
++  if (g_cancellable_is_cancelled(cancellable) || self->cancel) {
++    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
++    if (!self->keepalive)
++      goodix5125_session_deinit(self, sess);
++    g_atomic_int_add(&self->worker_count, -1);
++    return;
++  }
++
++  if (!goodix5125_capture_start(self, sess, &error))
++    goto out_error;
++
++  GVariant *data = verify_data->print_data;
++  if (!data || !g_variant_is_of_type(data, G_VARIANT_TYPE("aay"))) {
++    g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                "Missing enrollment data");
++    goto out_error;
++  }
++
++  gdouble best = 0.0;
++  guint n_templates = 0;
++  guint capture_attempt = 0;
++  guint max_capture_attempts = verify_capture_attempts();
++  guint weak_template = G_MAXUINT;
++  guint weak_evidence_count = 0;
++  gboolean weak_match_confirmed = FALSE;
++  guint consecutive_empty_frames = 0;
++  gboolean fresh_press_ready = FALSE;
++  gint64 scan_deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
++  if (sess->have_calibration)
++    {
++      /* A warm sensor can still have the final image from the preceding
++       * operation queued in its USB endpoint.  Start in the remove state and
++       * do not advertise that a finger is needed until empty frames from this
++       * operation have armed the fresh-press gate. */
++      report_finger_status_async(dev, FP_FINGER_STATUS_PRESENT,
++                                 FP_FINGER_STATUS_NEEDED);
++    }
++  while (capture_attempt < max_capture_attempts) {
++    guint8 image[GOODIX5125_IMAGE_PIXELS];
++    Goodix5125ImageStats image_stats;
++
++    for (;;) {
++      if (g_cancellable_is_cancelled(cancellable) || self->cancel) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
++        goto out_error;
++      }
++      if (!goodix5125_capture_image(self, sess, cancellable,
++                                    image, &image_stats, &error)) {
++        g_clear_error(&error);
++        g_set_error(&error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL,
++                    "Scan failed");
++        goto out_error;
++      }
++
++      /* Acknowledge every captured record, including empty/calibration frames. */
++      if (frame_pump_after_capture(self, &sess->rx) < 0) {
++        g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                    "Device did not accept frame pump");
++        goto out_error;
++      }
++      if (image_stats.likely_finger && fresh_press_ready)
++        break;
++
++      if (image_stats.likely_finger)
++        {
++          /* Never authenticate a pre-existing or queued image.  Requiring a
++           * measured empty sensor followed by a new press also prevents a
++           * rapid second VerifyStart from replaying the previous capture. */
++          consecutive_empty_frames = 0;
++          fp_warn("fresh-press gate rejected finger frame before empty sensor state");
++          report_finger_status_async(dev, FP_FINGER_STATUS_PRESENT,
++                                     FP_FINGER_STATUS_NEEDED);
++        }
++      else if (sess->have_calibration &&
++               !image_stats.calibration_obstructed)
++        {
++          consecutive_empty_frames++;
++          if (!fresh_press_ready && consecutive_empty_frames >= 2)
++            {
++              fresh_press_ready = TRUE;
++              fp_info("verification fresh-press gate armed after %u empty frames",
++                       consecutive_empty_frames);
++              report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED,
++                                         FP_FINGER_STATUS_PRESENT);
++            }
++        }
++
++      fp_warn("ignoring low-quality/empty verification frame and continuing to wait");
++      if (g_get_monotonic_time() >= scan_deadline) {
++        g_set_error(&error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_TOO_SHORT,
++                    "No usable fingerprint received in 20 seconds");
++        goto out_error;
++      }
++      if (image_stats.calibration_obstructed) {
++        report_finger_status_async(dev, FP_FINGER_STATUS_PRESENT,
++                                   FP_FINGER_STATUS_NEEDED);
++        g_usleep(800 * 1000);
++      }
++      if ((!sess->have_calibration
++             ? request_calibration_frame(self, &sess->rx)
++             : rearm_capture(self, &sess->rx)) < 0) {
++        g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                    "Device did not rearm calibration/image capture");
++        goto out_error;
++      }
++      if (sess->have_calibration && fresh_press_ready)
++        report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED,
++                                   FP_FINGER_STATUS_PRESENT);
++      g_usleep(200 * 1000);
++    }
++
++    report_finger_status_async(dev, FP_FINGER_STATUS_PRESENT,
++                               FP_FINGER_STATUS_NEEDED);
++    gdouble attempt_score = 0.0;
++    guint attempt_best_template = G_MAXUINT;
++    guint attempt_templates = 0;
++    if (!goodix5125_score_candidate(image, data, &attempt_score,
++                                    &attempt_best_template,
++                                    &attempt_templates, &error))
++      goto out_error;
++    capture_attempt++;
++    best = MAX(best, attempt_score);
++    n_templates = attempt_templates;
++    fp_info("verify capture %u/%u score=%.1f best=%.1f",
++            capture_attempt, max_capture_attempts, attempt_score, best);
++
++    if (attempt_score >= GOODIX5125_WEAK_EVIDENCE_SCORE &&
++        attempt_score < goodix5125_match_threshold() &&
++        attempt_best_template != G_MAXUINT)
++      {
++        if (weak_template == attempt_best_template)
++          weak_evidence_count++;
++        else
++          {
++            weak_template = attempt_best_template;
++            weak_evidence_count = 1;
++          }
++        fp_info("verify weak evidence template=%u count=%u/%u",
++                weak_template + 1, weak_evidence_count,
++                GOODIX5125_WEAK_EVIDENCE_REQUIRED);
++        weak_match_confirmed =
++          weak_evidence_count >= GOODIX5125_WEAK_EVIDENCE_REQUIRED;
++      }
++    else if (attempt_score < GOODIX5125_WEAK_EVIDENCE_SCORE)
++      {
++        weak_template = G_MAXUINT;
++        weak_evidence_count = 0;
++      }
++
++    if (best >= goodix5125_match_threshold() ||
++        weak_match_confirmed ||
++        capture_attempt >= max_capture_attempts)
++      break;
++
++    /* Keep the sensor disarmed briefly so the user can slightly adjust the
++     * same finger.  This improves overlap coverage without weakening any
++     * per-frame geometric or correlation checks. */
++    report_finger_status_async(dev, FP_FINGER_STATUS_NEEDED,
++                               FP_FINGER_STATUS_PRESENT);
++    g_usleep(800 * 1000);
++    if (rearm_capture(self, &sess->rx) < 0) {
++      g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                  "Device did not rearm verification retry");
++      goto out_error;
++    }
++  }
++
++  fp_info("verify score=%.1f threshold=%.1f templates=%u captures=%u weak-confirmed=%d",
++          best, goodix5125_match_threshold(), n_templates, capture_attempt,
++          weak_match_confirmed);
++  if (!self->keepalive)
++    goodix5125_session_deinit(self, sess);
++
++  VerifyResult *vr = g_new0(VerifyResult, 1);
++  vr->score = best;
++  vr->match = (best >= goodix5125_match_threshold() ||
++               weak_match_confirmed);
++  g_task_return_pointer(task, vr, g_free);
++  g_atomic_int_add(&self->worker_count, -1);
++  return;
++
++out_error:
++  g_task_return_error(task, g_steal_pointer(&error));
++  if (self->keepalive) {
++    goodix5125_drop_cached_session(self);
++  } else {
++    goodix5125_session_deinit(self, sess);
++  }
++  g_atomic_int_add(&self->worker_count, -1);
++}
++
++static void gx_verify_done(GObject *source_object, GAsyncResult *res, gpointer user_data) {
++  (void)user_data;
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(source_object);
++  FpDevice *dev = FP_DEVICE(self);
++  g_autoptr(GError) error = NULL;
++  VerifyResult *vr = g_task_propagate_pointer(G_TASK(res), &error);
++  if (error) {
++    /* Retry errors must be reported, then completed without an error. */
++    if (error->domain == FP_DEVICE_RETRY) {
++      fpi_device_verify_report(dev, FPI_MATCH_ERROR, NULL, g_steal_pointer(&error));
++      fpi_device_verify_complete(dev, NULL);
++      return;
++    }
++    fpi_device_verify_complete(dev, g_steal_pointer(&error));
++    return;
++  }
++  fpi_device_verify_report(dev, vr->match ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL, NULL, NULL);
++  fpi_device_verify_complete(dev, NULL);
++  g_free(vr);
++}
++
++static void gx_verify(FpDevice *dev) {
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(dev);
++  GCancellable *cancellable = fpi_device_get_cancellable(dev);
++  g_autoptr(GTask) task = g_task_new(self, cancellable, gx_verify_done, NULL);
++  g_task_set_priority(task, G_PRIORITY_DEFAULT_IDLE);
++  VerifyTaskData *data = g_new0(VerifyTaskData, 1);
++  FpPrint *print = NULL;
++  fpi_device_get_verify_data(dev, &print);
++  if (print != NULL)
++    g_object_get(print, "fpi-data", &data->print_data, NULL);
++  g_task_set_task_data(task, data, verify_task_data_free);
++  g_task_run_in_thread(task, verify_worker);
++}
++
++static void gx_cancel(FpDevice *dev) {
++  FpiDeviceGoodix5125 *self = FPI_DEVICE_GOODIX5125(dev);
++  self->cancel = TRUE;
++}
++
++static const FpIdEntry id_table[] = {
++    {.vid = GOODIX_VID, .pid = GOODIX_PID},
++    {.vid = 0, .pid = 0, .driver_data = 0},
++};
++
++static void fpi_device_goodix5125_init(FpiDeviceGoodix5125 *self) {
++  self->worker_count = 0;
++  self->close_poll_id = 0;
++  self->keepalive = FALSE;
++  self->sess_ready = FALSE;
++  self->sess = NULL;
++}
++
++static void fpi_device_goodix5125_class_init(FpiDeviceGoodix5125Class *klass) {
++  FpDeviceClass *dev_class = FP_DEVICE_CLASS(klass);
++
++  dev_class->id = "goodix5125";
++  dev_class->full_name = "Goodix Fingerprint Sensor (27c6:5125)";
++  dev_class->type = FP_DEVICE_TYPE_USB;
++  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++  dev_class->id_table = id_table;
++  /* One ChicagoHS capture is only 80x64.  Ten guided placements cover the
++   * fingertip much more reliably than the old five-stage enrollment while
++   * remaining quicker than the 19 partial captures seen in Windows traces. */
++  dev_class->nr_enroll_stages = 10;
++  dev_class->temp_hot_seconds = -1;
++
++  dev_class->open = gx_open;
++  dev_class->close = gx_close;
++  dev_class->enroll = gx_enroll;
++  dev_class->verify = gx_verify;
++  dev_class->cancel = gx_cancel;
++
++  if (goodix5125_ssl_ex_index < 0) {
++    goodix5125_ssl_ex_index = SSL_get_ex_new_index(0, (void *)"goodix5125", NULL, NULL, NULL);
++  }
++
++  fpi_device_class_auto_initialize_features(dev_class);
++}
+diff --git a/libfprint/drivers/goodix5125/goodix5125.h b/libfprint/drivers/goodix5125/goodix5125.h
+new file mode 100644
+index 0000000..5a993a2
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/goodix5125.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: LGPL-2.1+ */
++#pragma once
++
++#include <glib-object.h>
++
++#define FPI_TYPE_DEVICE_GOODIX5125 (fpi_device_goodix5125_get_type ())
++
++G_DECLARE_FINAL_TYPE (FpiDeviceGoodix5125, fpi_device_goodix5125, FPI, DEVICE_GOODIX5125, FpDevice)
+diff --git a/libfprint/drivers/goodix5125/goodix5125_crypto.c b/libfprint/drivers/goodix5125/goodix5125_crypto.c
+new file mode 100644
+index 0000000..ef3bcc2
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/goodix5125_crypto.c
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: LGPL-2.1+
++//
++// Goodix 27c6:5125 production PSK wrapping, reconstructed from gfusb.dll and
++// checked byte-for-byte against an official Windows provisioning exchange.
++
++#include "goodix5125_crypto.h"
++
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
++#include <string.h>
++
++static const uint8_t goodix_master_key[32] = {
++  0x5c, 0xba, 0x6e, 0x25, 0x81, 0x95, 0x18, 0xde,
++  0x2d, 0x53, 0xe9, 0x6d, 0xc0, 0x34, 0x7a, 0xb0,
++  0xd4, 0x27, 0xd4, 0x08, 0x4b, 0xda, 0x4f, 0xae,
++  0x1b, 0xff, 0x2b, 0x09, 0x11, 0x2a, 0x57, 0xe5,
++};
++
++static const uint8_t goodix_gcm_aad[16] = {
++  0x52, 0x2d, 0xc1, 0xf0, 0x99, 0x56, 0x7d, 0x07,
++  0xf4, 0x7f, 0x37, 0xa3, 0x2a, 0x84, 0x42, 0x7d,
++};
++
++static void
++put_u32_le (uint8_t out[4], uint32_t value)
++{
++  out[0] = (uint8_t) value;
++  out[1] = (uint8_t) (value >> 8);
++  out[2] = (uint8_t) (value >> 16);
++  out[3] = (uint8_t) (value >> 24);
++}
++
++static void
++put_u32_be (uint8_t out[4], uint32_t value)
++{
++  out[0] = (uint8_t) (value >> 24);
++  out[1] = (uint8_t) (value >> 16);
++  out[2] = (uint8_t) (value >> 8);
++  out[3] = (uint8_t) value;
++}
++
++static int
++sha256 (const uint8_t *data, size_t length, uint8_t output[32])
++{
++  unsigned int output_length = 0;
++
++  if (EVP_Digest (data, length, output, &output_length, EVP_sha256 (), NULL) != 1)
++    return -1;
++  return output_length == 32 ? 0 : -1;
++}
++
++static int
++derive_keys (uint8_t output[48])
++{
++  static const uint8_t label[] = {
++    'k', 'g', 'o', 'o', 'd', 'w', 'i', 'x', 'g', 0x00,
++  };
++  static const uint8_t context[] = {
++    'k', 'a', 'e', 'l', 'r', 'g', 'n', 'o',
++    'e', 'r', 'l', 'i', 't', 'h', 'm',
++  };
++  uint8_t input[4 + sizeof (label) + sizeof (context) + 4];
++  uint8_t digest[32];
++  unsigned int digest_length = 0;
++
++  memcpy (input + 4, label, sizeof (label));
++  memcpy (input + 4 + sizeof (label), context, sizeof (context));
++  put_u32_be (input + sizeof (input) - 4, 384);
++
++  for (uint32_t counter = 1; counter <= 2; counter++)
++    {
++      size_t take = counter == 1 ? 32 : 16;
++
++      put_u32_be (input, counter);
++      if (!HMAC (EVP_sha256 (), goodix_master_key, sizeof (goodix_master_key),
++                 input, sizeof (input), digest, &digest_length) ||
++          digest_length != sizeof (digest))
++        return -1;
++      memcpy (output + (counter - 1) * 32, digest, take);
++    }
++
++  OPENSSL_cleanse (digest, sizeof (digest));
++  return 0;
++}
++
++static int
++aes256_gcm_encrypt (const uint8_t key[32], const uint8_t iv[16],
++                    const uint8_t plaintext[GOODIX5125_PSK_LEN],
++                    uint8_t ciphertext[GOODIX5125_PSK_LEN], uint8_t tag[16])
++{
++  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new ();
++  int length = 0;
++  int ciphertext_length = 0;
++  int result = -1;
++
++  if (!ctx)
++    return -1;
++  if (EVP_EncryptInit_ex (ctx, EVP_aes_256_gcm (), NULL, NULL, NULL) != 1)
++    goto out;
++  if (EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL) != 1)
++    goto out;
++  if (EVP_EncryptInit_ex (ctx, NULL, NULL, key, iv) != 1)
++    goto out;
++  if (EVP_EncryptUpdate (ctx, NULL, &length, goodix_gcm_aad,
++                         sizeof (goodix_gcm_aad)) != 1)
++    goto out;
++  if (EVP_EncryptUpdate (ctx, ciphertext, &length, plaintext,
++                         GOODIX5125_PSK_LEN) != 1)
++    goto out;
++  ciphertext_length = length;
++  if (EVP_EncryptFinal_ex (ctx, ciphertext + ciphertext_length, &length) != 1)
++    goto out;
++  ciphertext_length += length;
++  if (ciphertext_length != GOODIX5125_PSK_LEN)
++    goto out;
++  if (EVP_CIPHER_CTX_ctrl (ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) != 1)
++    goto out;
++  result = 0;
++
++out:
++  EVP_CIPHER_CTX_free (ctx);
++  return result;
++}
++
++int
++goodix5125_wrap_psk (const uint8_t psk[GOODIX5125_PSK_LEN],
++                     uint8_t wrapped[GOODIX5125_PSK_WRAP_LEN])
++{
++  uint8_t derived[48];
++  uint8_t iv_input[2 + 4 + 8 + 16 * 4];
++  uint8_t iv_hash[32];
++  uint8_t auth_input[2 + 4 + GOODIX5125_PSK_LEN + 16];
++  unsigned int auth_length = 0;
++  size_t offset = 0;
++  int result = -1;
++
++  if (!psk || !wrapped)
++    return -1;
++  if (derive_keys (derived) < 0)
++    goto out;
++
++  iv_input[offset++] = 0x02;
++  iv_input[offset++] = 0xff;
++  put_u32_le (iv_input + offset, GOODIX5125_PSK_LEN);
++  offset += 4;
++  /* This psk_len / 4 quirk is present in the production DLL. */
++  memcpy (iv_input + offset, psk, GOODIX5125_PSK_LEN / 4);
++  offset += GOODIX5125_PSK_LEN / 4;
++  for (size_t i = 0; i < 16; i++)
++    {
++      put_u32_le (iv_input + offset, 3);
++      offset += 4;
++    }
++  if (offset != sizeof (iv_input) || sha256 (iv_input, sizeof (iv_input), iv_hash) < 0)
++    goto out;
++
++  wrapped[32] = 0x02;
++  wrapped[33] = 0xff;
++  put_u32_le (wrapped + 34, GOODIX5125_PSK_LEN);
++  memcpy (wrapped + 38, iv_hash, 16);
++  if (aes256_gcm_encrypt (derived, wrapped + 38, psk,
++                          wrapped + 54, wrapped + 86) < 0)
++    goto out;
++
++  memcpy (auth_input, wrapped + 32, 6);
++  memcpy (auth_input + 6, wrapped + 54, GOODIX5125_PSK_LEN + 16);
++  if (!HMAC (EVP_sha256 (), derived + 16, 32,
++             auth_input, sizeof (auth_input), wrapped, &auth_length) ||
++      auth_length != 32)
++    goto out;
++  result = 0;
++
++out:
++  OPENSSL_cleanse (derived, sizeof (derived));
++  OPENSSL_cleanse (iv_hash, sizeof (iv_hash));
++  OPENSSL_cleanse (auth_input, sizeof (auth_input));
++  return result;
++}
++
++int
++goodix5125_wrapped_hash (const uint8_t wrapped[GOODIX5125_PSK_WRAP_LEN],
++                        uint8_t hash[32])
++{
++  if (!wrapped || !hash)
++    return -1;
++  return sha256 (wrapped, GOODIX5125_PSK_WRAP_LEN, hash);
++}
+diff --git a/libfprint/drivers/goodix5125/goodix5125_crypto.h b/libfprint/drivers/goodix5125/goodix5125_crypto.h
+new file mode 100644
+index 0000000..1ae83e3
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/goodix5125_crypto.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: LGPL-2.1+ */
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#define GOODIX5125_PSK_LEN 32
++#define GOODIX5125_PSK_WRAP_LEN 102
++
++/* Build the protected 102-byte PSK value accepted by the 27c6:5125 MCU.
++ * Returns 0 on success and -1 on a cryptographic error. */
++int goodix5125_wrap_psk (const uint8_t psk[GOODIX5125_PSK_LEN],
++                         uint8_t wrapped[GOODIX5125_PSK_WRAP_LEN]);
++
++/* The MCU exposes SHA-256(wrapped) through the e409/e42a query. */
++int goodix5125_wrapped_hash (const uint8_t wrapped[GOODIX5125_PSK_WRAP_LEN],
++                            uint8_t hash[32]);
+diff --git a/libfprint/drivers/goodix5125/goodix5125_frames.h b/libfprint/drivers/goodix5125/goodix5125_frames.h
+new file mode 100644
+index 0000000..7d4dbd3
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/goodix5125_frames.h
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: LGPL-2.1+ */
++/*
++ * Auto-generated frame scripts for Goodix 27c6:5125 from Windows USB traces.
++ *
++ * Source in this workspace: linux_host/init_01_frames.h (generated from traces).
++ *
++ * These are A0 "control" frames. TLS records are transported in B0 frames.
++ */
++#pragma once
++
++#include <stddef.h>
++
++struct GoodixBlob {
++  const unsigned char *data;
++  size_t len;
++};
++
++/* Pre-TLS initialization script. */
++static const unsigned char goodix01_pre_tls_00[] = {0xa0,0x08,0x00,0xa8,0x01,0x05,0x00,0x00,0x00,0x00,0x00,0x88};
++static const unsigned char goodix01_pre_tls_01[] = {0xa0,0x06,0x00,0xa6,0xd5,0x03,0x00,0x00,0x00,0xd3};
++static const unsigned char goodix01_pre_tls_02[] = {0xa0,0x08,0x00,0xa8,0x01,0x05,0x00,0x00,0x00,0x00,0x00,0x88};
++static const unsigned char goodix01_pre_tls_03[] = {0xa0,0x06,0x00,0xa6,0xa8,0x03,0x00,0x00,0x00,0xff};
++static const unsigned char goodix01_pre_tls_04[] = {0xa0,0x08,0x00,0xa8,0x01,0x05,0x00,0x00,0x00,0x00,0x00,0x88};
++static const unsigned char goodix01_pre_tls_05[] = {0xa0,0x06,0x00,0xa6,0x97,0x03,0x00,0x01,0x02,0x0e};
++static const unsigned char goodix01_pre_tls_06[] = {0xa0,0x09,0x00,0xa9,0xaf,0x06,0x00,0x55,0x5b,0x60,0x00,0x00,0xe6};
++static const unsigned char goodix01_pre_tls_07[] = {0xa0,0x08,0x00,0xa8,0x01,0x05,0x00,0x00,0x00,0x00,0x00,0x88};
++static const unsigned char goodix01_pre_tls_08[] = {0xa0,0x06,0x00,0xa6,0xa8,0x03,0x00,0x00,0x00,0xff};
++static const unsigned char goodix01_pre_tls_09[] = {0xa0,0x0c,0x00,0xac,0xe4,0x09,0x00,0x02,0x00,0x01,0xbb,0x00,0x00,0x00,0x00,0xff};
++static const unsigned char goodix01_pre_tls_10[] = {0xa0,0x0c,0x00,0xac,0xe4,0x09,0x00,0x03,0x00,0x02,0xbb,0x00,0x00,0x00,0x00,0xfd};
++static const unsigned char goodix01_pre_tls_11[] = {0xa0,0x06,0x00,0xa6,0xa2,0x03,0x00,0x01,0x14,0xf0};
++static const unsigned char goodix01_pre_tls_12[] = {0xa0,0x09,0x00,0xa9,0x82,0x06,0x00,0x00,0x00,0x00,0x04,0x00,0x1e};
++static const unsigned char goodix01_pre_tls_13[] = {0xa0,0x06,0x00,0xa6,0xa6,0x03,0x00,0x00,0x00,0x01};
++static const unsigned char goodix01_pre_tls_14[] = {0xa0,0x06,0x00,0xa6,0xa2,0x03,0x00,0x01,0x14,0xf0};
++static const unsigned char goodix01_pre_tls_15[] = {0xa0,0x06,0x00,0xa6,0x70,0x03,0x00,0x14,0x00,0x23};
++static const unsigned char goodix01_pre_tls_16[] = {0xa0,0x09,0x00,0xa9,0x80,0x06,0x00,0x00,0x20,0x02,0x58,0x0b,0x9f};
++static const unsigned char goodix01_pre_tls_17[] = {0xa0,0x09,0x00,0xa9,0x80,0x06,0x00,0x00,0x36,0x02,0xb7,0x00,0x35};
++static const unsigned char goodix01_pre_tls_18[] = {0xa0,0x09,0x00,0xa9,0x80,0x06,0x00,0x00,0x38,0x02,0xb5,0x00,0x35};
++static const unsigned char goodix01_pre_tls_19[] = {0xa0,0x09,0x00,0xa9,0x80,0x06,0x00,0x00,0x3a,0x02,0xb5,0x00,0x33};
++static const unsigned char goodix01_pre_tls_20[] = {0xa0,0xe4,0x00,0x84,0x90,0xe1,0x00,0x70,0x11,0x74,0x85,0x00,0x85,0x2c,0xb1,0x18,0xc9,0x14,0xdd,0x00,0xdd,0x00,0xdd,0x00,0xba,0x00,0x01,0x80,0xca,0x00,0x04,0x00,0x84,0x00,0x15,0xb3,0x86,0x00,0x00,0xc4,0x88,0x00,0x00,0xba,0x8a,0x00,0x00,0xb2,0x8c,0x00,0x00,0xaa,0x8e,0x00,0x00,0xc1,0x90,0x00,0xbb,0xbb,0x92,0x00,0xb1,0xb1,0x94,0x00,0x00,0xa8,0x96,0x00,0x00,0xb6,0x98,0x00,0x00,0x00,0x9a,0x00,0x00,0x00,0xd2,0x00,0x00,0x00,0xd4,0x00,0x00,0x00,0xd6,0x00,0x00,0x00,0xd8,0x00,0x00,0x00,0x50,0x00,0x01,0x05,0xd0,0x00,0x00,0x00,0x70,0x00,0x00,0x00,0x72,0x00,0x78,0x56,0x74,0x00,0x34,0x12,0x20,0x00,0x10,0x40,0x5c,0x00,0x10,0x01,0x20,0x02,0x58,0x0b,0x36,0x02,0xb7,0x00,0x38,0x02,0xb5,0x00,0x3a,0x02,0xb5,0x00,0x2a,0x01,0x82,0x03,0x22,0x00,0x01,0x20,0x24,0x00,0x14,0x00,0x80,0x00,0x01,0x00,0x5c,0x00,0x00,0x01,0x56,0x00,0x04,0x20,0x58,0x00,0x03,0x02,0x32,0x00,0x0c,0x02,0x66,0x00,0x03,0x00,0x7c,0x00,0x00,0x58,0x82,0x00,0x80,0x1d,0x2a,0x01,0x08,0x00,0x54,0x00,0x10,0x01,0x62,0x00,0x04,0x03,0x64,0x00,0x19,0x00,0x66,0x00,0x03,0x00,0x7c,0x00,0x00,0x58,0x2a,0x01,0x08,0x00,0x52,0x00,0x08,0x00,0x54,0x00,0x00,0x01,0x66,0x00,0x03,0x00,0x7c,0x00,0x00,0x58,0x00,0x51,0x30,0x8f};
++static const unsigned char goodix01_pre_tls_21[] = {0xa0,0x06,0x00,0xa6,0xd1,0x03,0x00,0x00,0x00,0xd7};
++
++static const struct GoodixBlob goodix01_pre_tls_frames[] = {
++  { goodix01_pre_tls_00, sizeof(goodix01_pre_tls_00) },
++  { goodix01_pre_tls_01, sizeof(goodix01_pre_tls_01) },
++  { goodix01_pre_tls_02, sizeof(goodix01_pre_tls_02) },
++  { goodix01_pre_tls_03, sizeof(goodix01_pre_tls_03) },
++  { goodix01_pre_tls_04, sizeof(goodix01_pre_tls_04) },
++  { goodix01_pre_tls_05, sizeof(goodix01_pre_tls_05) },
++  { goodix01_pre_tls_06, sizeof(goodix01_pre_tls_06) },
++  { goodix01_pre_tls_07, sizeof(goodix01_pre_tls_07) },
++  { goodix01_pre_tls_08, sizeof(goodix01_pre_tls_08) },
++  { goodix01_pre_tls_09, sizeof(goodix01_pre_tls_09) },
++  { goodix01_pre_tls_10, sizeof(goodix01_pre_tls_10) },
++  { goodix01_pre_tls_11, sizeof(goodix01_pre_tls_11) },
++  { goodix01_pre_tls_12, sizeof(goodix01_pre_tls_12) },
++  { goodix01_pre_tls_13, sizeof(goodix01_pre_tls_13) },
++  { goodix01_pre_tls_14, sizeof(goodix01_pre_tls_14) },
++  { goodix01_pre_tls_15, sizeof(goodix01_pre_tls_15) },
++  { goodix01_pre_tls_16, sizeof(goodix01_pre_tls_16) },
++  { goodix01_pre_tls_17, sizeof(goodix01_pre_tls_17) },
++  { goodix01_pre_tls_18, sizeof(goodix01_pre_tls_18) },
++  { goodix01_pre_tls_19, sizeof(goodix01_pre_tls_19) },
++  { goodix01_pre_tls_20, sizeof(goodix01_pre_tls_20) },
++  { goodix01_pre_tls_21, sizeof(goodix01_pre_tls_21) },
++};
++
++static const size_t goodix01_pre_tls_frames_count =
++  sizeof(goodix01_pre_tls_frames) / sizeof(goodix01_pre_tls_frames[0]);
++
++/* Post-TLS initialization script. */
++static const unsigned char goodix01_post_tls_00[] = {0xa0,0x06,0x00,0xa6,0xd4,0x03,0x00,0x00,0x00,0xd3};
++static const unsigned char goodix01_post_tls_01[] = {0xa0,0x09,0x00,0xa9,0xaf,0x06,0x00,0x55,0x01,0x62,0x00,0x00,0x3e};
++static const unsigned char goodix01_post_tls_02[] = {0xa0,0x12,0x00,0xb2,0x36,0x0f,0x00,0x09,0x01,0xb0,0xb0,0xc0,0xc0,0xa8,0xa8,0xb8,0xb8,0xaa,0xaa,0xb9,0xb9,0xf5};
++static const unsigned char goodix01_post_tls_03[] = {0xa0,0x06,0x00,0xa6,0x50,0x03,0x00,0x01,0x00,0x56};
++static const unsigned char goodix01_post_tls_04[] = {0xa0,0x12,0x00,0xb2,0x36,0x0f,0x00,0x09,0x01,0x80,0xb0,0x80,0xc1,0x80,0xa7,0x80,0xb7,0x80,0xa9,0x80,0xb8,0x2b};
++static const unsigned char goodix01_post_tls_05[] = {0xa0,0x09,0x00,0xa9,0x82,0x06,0x00,0x00,0x82,0x00,0x02,0x00,0x9e};
++static const unsigned char goodix01_post_tls_06[] = {0xa0,0x06,0x00,0xa6,0x20,0x03,0x00,0x01,0x00,0x86};
++
++static const struct GoodixBlob goodix01_post_tls_frames[] = {
++  { goodix01_post_tls_00, sizeof(goodix01_post_tls_00) },
++  { goodix01_post_tls_01, sizeof(goodix01_post_tls_01) },
++  { goodix01_post_tls_02, sizeof(goodix01_post_tls_02) },
++  { goodix01_post_tls_03, sizeof(goodix01_post_tls_03) },
++  { goodix01_post_tls_04, sizeof(goodix01_post_tls_04) },
++  { goodix01_post_tls_05, sizeof(goodix01_post_tls_05) },
++  { goodix01_post_tls_06, sizeof(goodix01_post_tls_06) },
++};
++
++static const size_t goodix01_post_tls_frames_count =
++  sizeof(goodix01_post_tls_frames) / sizeof(goodix01_post_tls_frames[0]);
+diff --git a/libfprint/drivers/goodix5125/goodix5125_image.c b/libfprint/drivers/goodix5125/goodix5125_image.c
+new file mode 100644
+index 0000000..e17966a
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/goodix5125_image.c
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: LGPL-2.1+
++
++/* Goodix 27c6:5125 / ChicagoHS image decoder.
++ *
++ * The wire payload is not an 80x96 8-bit image.  ChicagoHUDataRegroup in the
++ * Windows gfusb.dll shows that each six bytes contain four 12-bit samples and
++ * that samples arrive column-first.  Treating these bytes as pixels caused the
++ * old experimental matcher to compare high-entropy transport data and accept
++ * an empty sensor.
++ */
++
++#include "goodix5125_image.h"
++
++#include <string.h>
++
++#define GOODIX5125_MESSAGE_HEADER_LEN 8
++#define GOODIX5125_IMAGE_CRC_LEN 4
++#define GOODIX5125_TRAILER 0x88
++
++static guint16
++histogram_percentile (const guint32 *histogram,
++                      guint          histogram_len,
++                      guint          target)
++{
++  guint accumulated = 0;
++
++  for (guint value = 0; value < histogram_len; value++)
++    {
++      accumulated += histogram[value];
++      if (accumulated > target)
++        return (guint16) value;
++    }
++
++  return 4095;
++}
++
++static void
++unpack_four (const guint8 input[6], guint16 output[4])
++{
++  output[0] = (guint16) (((input[0] & 0x0f) << 8) | input[1]);
++  output[1] = (guint16) ((input[3] << 4) | (input[0] >> 4));
++  output[2] = (guint16) (((input[5] & 0x0f) << 8) | input[2]);
++  output[3] = (guint16) ((input[4] << 4) | (input[5] >> 4));
++}
++
++gboolean
++goodix5125_decode_image_raw (const guint8         *plaintext,
++                             gsize                 plaintext_len,
++                             guint16               raw[GOODIX5125_IMAGE_PIXELS],
++                             guint8                image[GOODIX5125_IMAGE_PIXELS],
++                             Goodix5125ImageStats *stats)
++{
++  guint32 histogram[4096] = { 0 };
++  const guint8 *packed;
++  guint sample = 0;
++  guint16 low;
++  guint16 high;
++  guint64 edge_sum = 0;
++  guint strong_edges = 0;
++  guint edge_count = 0;
++
++  g_return_val_if_fail (plaintext != NULL, FALSE);
++  g_return_val_if_fail (raw != NULL, FALSE);
++  g_return_val_if_fail (image != NULL, FALSE);
++
++  if (plaintext_len != GOODIX5125_PLAINTEXT_LEN)
++    return FALSE;
++  if (plaintext[0] != 0x20 && plaintext[0] != 0x22)
++    return FALSE;
++  if ((guint16) (plaintext[1] | ((guint16) plaintext[2] << 8)) !=
++      GOODIX5125_PLAINTEXT_LEN - 3)
++    return FALSE;
++  if (plaintext[GOODIX5125_PLAINTEXT_LEN - 1] != GOODIX5125_TRAILER)
++    return FALSE;
++
++  /* Bytes 3..7 are the vendor message header.  The final five bytes are a
++   * four-byte image CRC and the 0x88 message trailer. */
++  packed = plaintext + GOODIX5125_MESSAGE_HEADER_LEN;
++  for (guint offset = 0; offset < GOODIX5125_PACKED_IMAGE_LEN; offset += 6)
++    {
++      guint16 values[4];
++
++      unpack_four (packed + offset, values);
++      for (guint i = 0; i < G_N_ELEMENTS (values); i++, sample++)
++        {
++          guint destination = (sample % GOODIX5125_IMAGE_HEIGHT) * GOODIX5125_IMAGE_WIDTH +
++                              sample / GOODIX5125_IMAGE_HEIGHT;
++          raw[destination] = values[i];
++          histogram[values[i]]++;
++        }
++    }
++
++  if (sample != GOODIX5125_IMAGE_PIXELS)
++    return FALSE;
++
++  low = histogram_percentile (histogram, G_N_ELEMENTS (histogram),
++                              (GOODIX5125_IMAGE_PIXELS - 1) / 100);
++  high = histogram_percentile (histogram, G_N_ELEMENTS (histogram),
++                               ((GOODIX5125_IMAGE_PIXELS - 1) * 99) / 100);
++  if (high <= low)
++    return FALSE;
++
++  for (guint i = 0; i < GOODIX5125_IMAGE_PIXELS; i++)
++    {
++      gint value = ((gint) raw[i] - low) * 255 / (high - low);
++      image[i] = (guint8) CLAMP (value, 0, 255);
++    }
++
++  /* Ignore the package-edge artefact and score local ridge energy.  In the
++   * available hardware traces an empty sensor measured 11.5 / 0.021 while 37
++   * finger frames measured at least 16.8 / 0.14.  These deliberately
++   * conservative cut-offs are only a precondition; the biometric matcher is
++   * still responsible for identity. */
++  for (guint y = 4; y < GOODIX5125_IMAGE_HEIGHT - 4; y++)
++    for (guint x = 4; x < GOODIX5125_IMAGE_WIDTH - 4; x++)
++      {
++        guint index = y * GOODIX5125_IMAGE_WIDTH + x;
++        guint horizontal = ABS ((gint) image[index] - image[index - 1]);
++        guint vertical = ABS ((gint) image[index] - image[index - GOODIX5125_IMAGE_WIDTH]);
++
++        edge_sum += horizontal + vertical;
++        strong_edges += horizontal > 32;
++        strong_edges += vertical > 32;
++        edge_count += 2;
++      }
++
++  if (stats != NULL)
++    {
++      memset (stats, 0, sizeof (*stats));
++      stats->packet_type = plaintext[0];
++      stats->percentile_01 = low;
++      stats->percentile_99 = high;
++      stats->mean_edge = (gdouble) edge_sum / edge_count;
++      stats->strong_edge_fraction = (gdouble) strong_edges / edge_count;
++      /* Frames spanning almost the complete 12-bit range are the noisy first
++       * capture/calibration record, not a fingerprint.  Live hardware produced
++       * 1st/99th percentiles around 39/4049 for those records, versus
++       * 635..695 / 2071..2100 for valid finger images. */
++      stats->likely_finger = low >= 128 && high <= 3967 &&
++                             stats->mean_edge >= 14.0 &&
++                             stats->strong_edge_fraction >= 0.07;
++    }
++
++  return TRUE;
++}
++
++gboolean
++goodix5125_decode_image (const guint8         *plaintext,
++                         gsize                 plaintext_len,
++                         guint8                image[GOODIX5125_IMAGE_PIXELS],
++                         Goodix5125ImageStats *stats)
++{
++  guint16 raw[GOODIX5125_IMAGE_PIXELS];
++
++  return goodix5125_decode_image_raw (plaintext, plaintext_len,
++                                      raw, image, stats);
++}
++
++void
++goodix5125_flatfield_image (const guint16 raw[GOODIX5125_IMAGE_PIXELS],
++                            const guint16 calibration[GOODIX5125_IMAGE_PIXELS],
++                            guint8 image[GOODIX5125_IMAGE_PIXELS])
++{
++  /* A signed 12-bit difference spans -4095..4095. */
++  guint32 histogram[8191] = { 0 };
++  guint16 low;
++  guint16 high;
++
++  g_return_if_fail (raw != NULL);
++  g_return_if_fail (calibration != NULL);
++  g_return_if_fail (image != NULL);
++
++  for (guint i = 0; i < GOODIX5125_IMAGE_PIXELS; i++)
++    {
++      guint difference = (guint) ((gint) raw[i] - calibration[i] + 4095);
++      histogram[difference]++;
++    }
++
++  low = histogram_percentile (histogram, G_N_ELEMENTS (histogram),
++                              (GOODIX5125_IMAGE_PIXELS - 1) / 100);
++  high = histogram_percentile (histogram, G_N_ELEMENTS (histogram),
++                               ((GOODIX5125_IMAGE_PIXELS - 1) * 99) / 100);
++  if (high <= low)
++    {
++      memset (image, 0, GOODIX5125_IMAGE_PIXELS);
++      return;
++    }
++
++  for (guint i = 0; i < GOODIX5125_IMAGE_PIXELS; i++)
++    {
++      gint difference = (gint) raw[i] - calibration[i] + 4095;
++      gint value = (difference - low) * 255 / (high - low);
++      image[i] = (guint8) CLAMP (value, 0, 255);
++    }
++}
+diff --git a/libfprint/drivers/goodix5125/goodix5125_image.h b/libfprint/drivers/goodix5125/goodix5125_image.h
+new file mode 100644
+index 0000000..b10e4ec
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/goodix5125_image.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: LGPL-2.1+
++
++#pragma once
++
++#include <glib.h>
++
++#define GOODIX5125_IMAGE_WIDTH 80
++#define GOODIX5125_IMAGE_HEIGHT 64
++#define GOODIX5125_IMAGE_PIXELS (GOODIX5125_IMAGE_WIDTH * GOODIX5125_IMAGE_HEIGHT)
++#define GOODIX5125_PACKED_IMAGE_LEN 7680
++#define GOODIX5125_PLAINTEXT_LEN 7693
++
++typedef struct
++{
++  guint8   packet_type;
++  guint16  percentile_01;
++  guint16  percentile_99;
++  gdouble  mean_edge;
++  gdouble  strong_edge_fraction;
++  gboolean likely_finger;
++  gboolean calibration_captured;
++  /* Set by the session layer when a finger covered the sensor before the
++   * mandatory no-finger flat-field frame could be acquired. */
++  gboolean calibration_obstructed;
++} Goodix5125ImageStats;
++
++/* Decode one complete TLS ApplicationData payload from the ChicagoHS sensor.
++ * The output is a contrast-normalized, row-major 80x64 grayscale image. */
++gboolean goodix5125_decode_image (const guint8         *plaintext,
++                                  gsize                 plaintext_len,
++                                  guint8                image[GOODIX5125_IMAGE_PIXELS],
++                                  Goodix5125ImageStats *stats);
++
++/* Decode both representations in one pass.  The 12-bit form is retained in
++ * memory only so a clean no-finger frame can be used for flat-field
++ * correction of later captures. */
++gboolean goodix5125_decode_image_raw (const guint8         *plaintext,
++                                      gsize                 plaintext_len,
++                                      guint16               raw[GOODIX5125_IMAGE_PIXELS],
++                                      guint8                image[GOODIX5125_IMAGE_PIXELS],
++                                      Goodix5125ImageStats *stats);
++
++/* Approximation of the Windows ChicagoHS preprocessing input: remove the
++ * sensor's fixed response using the session's no-finger calibration frame,
++ * then robustly normalize to 8-bit. */
++void goodix5125_flatfield_image (const guint16 raw[GOODIX5125_IMAGE_PIXELS],
++                                 const guint16 calibration[GOODIX5125_IMAGE_PIXELS],
++                                 guint8 image[GOODIX5125_IMAGE_PIXELS]);
+diff --git a/libfprint/drivers/goodix5125/sigfm.cpp b/libfprint/drivers/goodix5125/sigfm.cpp
+new file mode 100644
+index 0000000..4eaa659
+--- /dev/null
++++ b/libfprint/drivers/goodix5125/sigfm.cpp
+@@ -0,0 +1,488 @@
++// SPDX-License-Identifier: LGPL-2.1+
++//
++// Minimal in-memory port of goodix-fp-linux-dev/sigfm.
++// The upstream project is a PoC; this file provides a stable C ABI for libfprint.
++
++#include <opencv2/calib3d.hpp>
++#include <opencv2/core.hpp>
++#include <opencv2/features2d.hpp>
++#include <opencv2/imgcodecs.hpp>
++#include <opencv2/imgproc.hpp>
++
++#include <cstdint>
++#include <cstring>
++#include <cstdarg>
++#include <cstdlib>
++#include <cstdio>
++#include <algorithm>
++#include <cmath>
++#include <string>
++#include <vector>
++
++extern "C" {
++int goodix_sigfm_compute_template(const uint8_t *img, int w, int h, uint8_t **out, size_t *out_len);
++double goodix_sigfm_match_template(const uint8_t *img, int w, int h, const uint8_t *tmpl, size_t tmpl_len);
++double goodix_sigfm_match_templates(const uint8_t *tmpl_a, size_t len_a, const uint8_t *tmpl_b, size_t len_b);
++void goodix_sigfm_free(void *p);
++}
++
++namespace {
++
++static bool sigfm_debug_enabled() {
++  const char *v = std::getenv("SIGFM_DEBUG");
++  return v && v[0] && v[0] != '0';
++}
++
++static void sigfm_dbg(const char *fmt, ...) {
++  if (!sigfm_debug_enabled())
++    return;
++  std::fprintf(stderr, "sigfm: ");
++  va_list ap;
++  va_start(ap, fmt);
++  std::vfprintf(stderr, fmt, ap);
++  va_end(ap);
++  std::fprintf(stderr, "\n");
++  std::fflush(stderr);
++}
++
++static cv::Mat preprocess(const uint8_t *img, int w, int h) {
++  // Input is raw grayscale.
++  cv::Mat m(h, w, CV_8UC1, const_cast<uint8_t *>(img));
++  cv::Mat work = m.clone();
++
++  // Flat-field output has the same dark-ridge polarity as the vendor
++  // preprocessor. Keep an explicit diagnostic override, but do not invert by
++  // default.
++  const char *inv_env = std::getenv("SIGFM_INVERT");
++  bool do_invert = inv_env && inv_env[0] == '1';
++  if (do_invert) {
++    cv::bitwise_not(work, work);
++  }
++
++  double mn = 0.0, mx = 0.0;
++  cv::minMaxLoc(work, &mn, &mx);
++
++  // Contrast enhancement: CLAHE works better than global min/max normalization on small sensors.
++  cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(/*clipLimit=*/2.0, /*tileGridSize=*/cv::Size(4, 4));
++  clahe->apply(work, work);
++
++  // Upscale before SIFT; on 80x64 images, upscaling helps produce more stable keypoints.
++  cv::Mat up;
++  cv::resize(work, up, cv::Size(), 4.0, 4.0, cv::INTER_CUBIC);
++
++  sigfm_dbg("preprocess: w=%d h=%d invert=%d min=%.1f max=%.1f up=%dx%d",
++            w, h, do_invert ? 1 : 0, mn, mx, up.cols, up.rows);
++  return up;
++}
++
++static void sift_features(const cv::Mat &img, std::vector<cv::KeyPoint> &kps, cv::Mat &desc) {
++  /* A partial 80x64 fingerprint often contains long parallel ridges but no
++   * corner-like SIFT detections or NBIS minutiae. Sampling SIFT on a fixed
++   * dense grid preserves the local ridge texture needed to register two
++   * overlapping placements. */
++  auto sift = cv::SIFT::create(/*nfeatures=*/600,
++                               /*nOctaveLayers=*/3,
++                               /*contrastThreshold=*/0.01,
++                               /*edgeThreshold=*/12,
++                               /*sigma=*/1.2);
++  kps.clear();
++  for (int y = 12; y < img.rows - 11; y += 12)
++    for (int x = 12; x < img.cols - 11; x += 12)
++      kps.emplace_back((float)x, (float)y, 16.0f);
++  sift->compute(img, kps, desc);
++  sigfm_dbg("sift: kps=%zu desc=%dx%d type=%d", kps.size(), desc.rows, desc.cols, desc.type());
++}
++
++static void write_u32(std::vector<uint8_t> &out, uint32_t v) {
++  out.push_back((uint8_t)(v & 0xffu));
++  out.push_back((uint8_t)((v >> 8) & 0xffu));
++  out.push_back((uint8_t)((v >> 16) & 0xffu));
++  out.push_back((uint8_t)((v >> 24) & 0xffu));
++}
++
++static bool read_u32(const uint8_t *&p, const uint8_t *end, uint32_t &out) {
++  if (end - p < 4)
++    return false;
++  out = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++  p += 4;
++  return true;
++}
++
++static void write_f32(std::vector<uint8_t> &out, float v) {
++  uint8_t b[4];
++  std::memcpy(b, &v, 4);
++  out.insert(out.end(), b, b + 4);
++}
++
++static bool read_f32(const uint8_t *&p, const uint8_t *end, float &out) {
++  if (end - p < 4)
++    return false;
++  std::memcpy(&out, p, 4);
++  p += 4;
++  return true;
++}
++
++static void serialize_bin(const uint8_t *image, int width, int height,
++                          const std::vector<cv::KeyPoint> &kps_in,
++                          const cv::Mat &desc_in,
++                          std::vector<uint8_t> &out) {
++  // Binary template format:
++  // u32 magic 'SGF2', u32 version (2)
++  // u32 width, height, image_len; image_len bytes of flat-field image
++  // u32 n
++  // u32 desc_cols (expected 128)
++  // n times:
++  //   f32 x, f32 y, f32 size, f32 angle, f32 response, i32 octave, i32 class_id
++  //   desc_cols * f32 descriptor
++  cv::Mat desc;
++  if (desc_in.type() == CV_32F)
++    desc = desc_in;
++  else
++    desc_in.convertTo(desc, CV_32F);
++
++  const uint32_t magic = 0x32464753; // 'SGF2' in little endian
++  const uint32_t version = 2;
++  const uint32_t n = (uint32_t)kps_in.size();
++  const uint32_t cols = (uint32_t)desc.cols;
++  const uint32_t image_len = (uint32_t)width * (uint32_t)height;
++
++  out.clear();
++  out.reserve(28 + image_len + (size_t)n * (28 + (size_t)cols * 4));
++  write_u32(out, magic);
++  write_u32(out, version);
++  write_u32(out, (uint32_t)width);
++  write_u32(out, (uint32_t)height);
++  write_u32(out, image_len);
++  write_u32(out, n);
++  write_u32(out, cols);
++  out.insert(out.end(), image, image + image_len);
++
++  for (uint32_t i = 0; i < n; i++) {
++    const cv::KeyPoint &kp = kps_in[i];
++    write_f32(out, kp.pt.x);
++    write_f32(out, kp.pt.y);
++    write_f32(out, kp.size);
++    write_f32(out, kp.angle);
++    write_f32(out, kp.response);
++    write_u32(out, (uint32_t)kp.octave);
++    write_u32(out, (uint32_t)kp.class_id);
++
++    const float *row = desc.ptr<float>((int)i);
++    for (uint32_t j = 0; j < cols; j++)
++      write_f32(out, row[j]);
++  }
++  sigfm_dbg("serialize: n=%u cols=%u bytes=%zu", n, cols, out.size());
++}
++
++static bool deserialize_bin(const uint8_t *tmpl, size_t len,
++                            cv::Mat &image,
++                            std::vector<cv::KeyPoint> &kps,
++                            cv::Mat &desc) {
++  image.release();
++  kps.clear();
++  desc.release();
++  const uint8_t *p = tmpl;
++  const uint8_t *end = tmpl + len;
++
++  uint32_t magic = 0, version = 0, width = 0, height = 0;
++  uint32_t image_len = 0, n = 0, cols = 0;
++  if (!read_u32(p, end, magic) || !read_u32(p, end, version) ||
++      !read_u32(p, end, width) || !read_u32(p, end, height) ||
++      !read_u32(p, end, image_len) || !read_u32(p, end, n) ||
++      !read_u32(p, end, cols))
++    return false;
++  if (magic != 0x32464753 || version != 2)
++    return false;
++  if (width == 0 || height == 0 || width > 1024 || height > 1024 ||
++      image_len != width * height || (size_t)(end - p) < image_len)
++    return false;
++  if (n == 0 || n > 4096 || cols == 0 || cols > 512)
++    return false;
++
++  image = cv::Mat((int)height, (int)width, CV_8UC1);
++  std::memcpy(image.data, p, image_len);
++  p += image_len;
++
++  // Quick bounds check.
++  const size_t per = 28u + (size_t)cols * 4u;
++  if ((size_t)(end - p) < (size_t)n * per)
++    return false;
++
++  kps.reserve(n);
++  desc = cv::Mat((int)n, (int)cols, CV_32F);
++  for (uint32_t i = 0; i < n; i++) {
++    float x = 0, y = 0, size = 0, angle = 0, response = 0;
++    uint32_t octave_u = 0, class_u = 0;
++    if (!read_f32(p, end, x) || !read_f32(p, end, y) || !read_f32(p, end, size) || !read_f32(p, end, angle) ||
++        !read_f32(p, end, response) || !read_u32(p, end, octave_u) || !read_u32(p, end, class_u))
++      return false;
++    cv::KeyPoint kp;
++    kp.pt.x = x;
++    kp.pt.y = y;
++    kp.size = size;
++    kp.angle = angle;
++    kp.response = response;
++    kp.octave = (int)octave_u;
++    kp.class_id = (int)class_u;
++    kps.push_back(kp);
++
++    float *row = desc.ptr<float>((int)i);
++    for (uint32_t j = 0; j < cols; j++) {
++      float v = 0;
++      if (!read_f32(p, end, v))
++        return false;
++      row[j] = v;
++    }
++  }
++  sigfm_dbg("deserialize: n=%u cols=%u", n, cols);
++  return true;
++}
++
++struct MatchPair {
++  cv::Point2f a;
++  cv::Point2f b;
++};
++
++static double overlap_correlation(const cv::Mat &image_a,
++                                  const cv::Mat &image_b,
++                                  const cv::Mat &affine) {
++  cv::Mat warped;
++  cv::Mat source_mask(image_b.size(), CV_8UC1, cv::Scalar(255));
++  cv::Mat valid;
++  cv::warpAffine(image_b, warped, affine, image_a.size(),
++                 cv::INTER_LINEAR | cv::WARP_INVERSE_MAP,
++                 cv::BORDER_CONSTANT, cv::Scalar(0));
++  cv::warpAffine(source_mask, valid, affine, image_a.size(),
++                 cv::INTER_NEAREST | cv::WARP_INVERSE_MAP,
++                 cv::BORDER_CONSTANT, cv::Scalar(0));
++
++  double sum_a = 0.0, sum_b = 0.0;
++  double sum_aa = 0.0, sum_bb = 0.0, sum_ab = 0.0;
++  size_t count = 0;
++  for (int y = 0; y < image_a.rows; y++) {
++    const uint8_t *row_a = image_a.ptr<uint8_t>(y);
++    const uint8_t *row_b = warped.ptr<uint8_t>(y);
++    const uint8_t *row_m = valid.ptr<uint8_t>(y);
++    for (int x = 0; x < image_a.cols; x++) {
++      if (row_m[x] == 0)
++        continue;
++      double a = row_a[x];
++      double b = row_b[x];
++      sum_a += a;
++      sum_b += b;
++      sum_aa += a * a;
++      sum_bb += b * b;
++      sum_ab += a * b;
++      count++;
++    }
++  }
++  if (count < 256)
++    return 0.0;
++  double covariance = sum_ab - sum_a * sum_b / count;
++  double variance_a = sum_aa - sum_a * sum_a / count;
++  double variance_b = sum_bb - sum_b * sum_b / count;
++  double denominator = std::sqrt(std::max(0.0, variance_a * variance_b));
++  return denominator > 0.0 ? covariance / denominator : 0.0;
++}
++
++static double match_score(const cv::Mat &image_a,
++                          const std::vector<cv::KeyPoint> &kps_a,
++                          const cv::Mat &desc_a,
++                          const cv::Mat &image_b,
++                          const std::vector<cv::KeyPoint> &kps_b,
++                          const cv::Mat &desc_b) {
++  if (desc_a.empty() || desc_b.empty()) {
++    sigfm_dbg("match: empty descriptors a_empty=%d b_empty=%d",
++              desc_a.empty() ? 1 : 0, desc_b.empty() ? 1 : 0);
++    return 0.0;
++  }
++
++  cv::Ptr<cv::BFMatcher> bfm = cv::BFMatcher::create(cv::NORM_L2, true);
++  std::vector<cv::DMatch> matches;
++  bfm->match(desc_a, desc_b, matches);
++  std::sort(matches.begin(), matches.end(),
++            [](const cv::DMatch &a, const cv::DMatch &b) {
++              return a.distance < b.distance;
++            });
++
++  /* Mutual matches and a bounded descriptor distance remove the ambiguity of
++   * repetitive ridges. Limit RANSAC input so the 500-point dense grid remains
++   * fast and the score has a stable maximum of 80. */
++  std::vector<MatchPair> pairs;
++  pairs.reserve(std::min<size_t>(80, matches.size()));
++  for (const auto &match : matches) {
++    if (pairs.size() >= 80 || match.distance >= 260.0f)
++      break;
++    pairs.push_back({kps_a[match.queryIdx].pt,
++                     kps_b[match.trainIdx].pt});
++  }
++  sigfm_dbg("match: mutual_good=%zu a_kps=%zu b_kps=%zu",
++            pairs.size(), kps_a.size(), kps_b.size());
++  if (pairs.size() < 12)
++    return 0.0;
++
++  // Robust geometric consistency: estimate an affine transform with RANSAC and count inliers.
++  // Fingerprint press sensors can shift/rotate between captures; an affine model is a good first approximation.
++  std::vector<cv::Point2f> a;
++  std::vector<cv::Point2f> b;
++  a.reserve(pairs.size());
++  b.reserve(pairs.size());
++  for (const auto &p : pairs) {
++    a.push_back(p.a);
++    b.push_back(p.b);
++  }
++
++  cv::Mat inliers;
++  cv::Mat aff = cv::estimateAffinePartial2D(a, b, inliers, cv::RANSAC,
++                                            /*ransacReprojThreshold=*/8.0,
++                                            /*maxIters=*/3000,
++                                            /*confidence=*/0.995,
++                                            /*refineIters=*/10);
++  sigfm_dbg("match: affine=%s inliers_mat=%dx%d",
++            aff.empty() ? "empty" : "ok",
++            inliers.rows, inliers.cols);
++  if (inliers.empty())
++    return 0.0;
++
++  int cnt = 0;
++  std::vector<cv::Point2f> inlier_points;
++  for (int i = 0; i < inliers.rows; i++) {
++    if (inliers.at<uchar>(i, 0)) {
++      cnt++;
++      inlier_points.push_back(a[i]);
++    }
++  }
++  if (cnt < 12)
++    return 0.0;
++
++  double m00 = aff.at<double>(0, 0);
++  double m01 = aff.at<double>(0, 1);
++  double scale = std::sqrt(m00 * m00 + m01 * m01);
++  double angle = std::abs(std::atan2(m01, m00) * 180.0 / CV_PI);
++  std::vector<cv::Point2f> hull;
++  cv::convexHull(inlier_points, hull);
++  double coverage = hull.size() >= 3
++                      ? std::abs(cv::contourArea(hull)) /
++                          (image_a.cols * image_a.rows)
++                      : 0.0;
++  double correlation = overlap_correlation(image_a, image_b, aff);
++
++  sigfm_dbg("match: inliers=%d scale=%.3f angle=%.2f coverage=%.3f corr=%.3f",
++            cnt, scale, angle, coverage, correlation);
++  /* Dense ridge descriptors can occasionally align a small patch from a
++   * different finger.  Live cross-finger tests produced plausible geometry
++   * but only 0.437 and 0.512 overlap correlation.  A hard correlation floor
++   * is therefore a biometric gate, not merely a contribution to the score. */
++  if (scale < 0.88 || scale > 1.12 || angle > 30.0 ||
++      coverage < 0.05 || correlation < 0.55) {
++    sigfm_dbg("match: rejected geometry; required scale=0.88..1.12 angle<=30 coverage>=0.05 corr>=0.550");
++    return 0.0;
++  }
++
++  /* Raw RANSAC inlier count alone is unstable on the sensor's small 80x64
++   * active area: a correctly aligned partial press can have only 12--19
++   * inliers while still showing strong ridge correlation over a useful
++   * portion of the frame.  Preserve the independent fail-closed geometry
++   * gates above, then combine the three independent pieces of evidence into
++   * the score consumed by GOODIX5125_MATCH_THRESHOLD. */
++  double score = (double)cnt + 40.0 * coverage +
++                 20.0 * std::max(0.0, correlation - 0.40);
++  /* Correlation from 0.55 to 0.60 is useful evidence only when its geometry
++   * is substantially stronger than the minimum.  Encode it below the normal
++   * match threshold so the session layer can require three captures against
++   * the same enrollment template. */
++  if (correlation < 0.60) {
++    if (cnt < 35 || coverage < 0.07) {
++      sigfm_dbg("match: rejected weak correlation evidence inliers=%d coverage=%.3f corr=%.3f",
++                cnt, coverage, correlation);
++      return 0.0;
++    }
++    sigfm_dbg("match: weak evidence score=19.0 raw=%.1f corr=%.3f", score,
++              correlation);
++    return 19.0;
++  }
++  if (score < 20.0) {
++    sigfm_dbg("match: weak evidence score=19.0 raw=%.1f corr=%.3f", score,
++              correlation);
++    return 19.0;
++  }
++  sigfm_dbg("match: accepted geometry score=%.1f", score);
++  return score;
++}
++
++} // namespace
++
++extern "C" int goodix_sigfm_compute_template(const uint8_t *img, int w, int h, uint8_t **out, size_t *out_len) {
++  if (!img || w <= 0 || h <= 0 || !out || !out_len)
++    return -1;
++  try {
++    cv::Mat prep = preprocess(img, w, h);
++    std::vector<cv::KeyPoint> kps;
++    cv::Mat desc;
++    sift_features(prep, kps, desc);
++    if (desc.empty() || (size_t)desc.rows != kps.size())
++      return -1;
++    std::vector<uint8_t> blob;
++    serialize_bin(img, w, h, kps, desc, blob);
++    uint8_t *buf = (uint8_t *)std::malloc(blob.size());
++    if (!buf)
++      return -1;
++    std::memcpy(buf, blob.data(), blob.size());
++    *out = buf;
++    *out_len = blob.size();
++    return 0;
++  } catch (...) {
++    return -1;
++  }
++}
++
++extern "C" double goodix_sigfm_match_template(const uint8_t *img, int w, int h, const uint8_t *tmpl, size_t tmpl_len) {
++  if (!img || w <= 0 || h <= 0 || !tmpl || tmpl_len == 0)
++    return 0.0;
++  try {
++    cv::Mat image_db;
++    std::vector<cv::KeyPoint> kps_db;
++    cv::Mat desc_db;
++    if (!deserialize_bin(tmpl, tmpl_len, image_db, kps_db, desc_db))
++      return 0.0;
++
++    cv::Mat prep = preprocess(img, w, h);
++    cv::Mat prep_db = preprocess(image_db.data, image_db.cols, image_db.rows);
++    std::vector<cv::KeyPoint> kps_img;
++    cv::Mat desc_img;
++    sift_features(prep, kps_img, desc_img);
++    return match_score(prep, kps_img, desc_img,
++                       prep_db, kps_db, desc_db);
++  } catch (...) {
++    return 0.0;
++  }
++}
++
++extern "C" double goodix_sigfm_match_templates(const uint8_t *tmpl_a, size_t len_a, const uint8_t *tmpl_b, size_t len_b) {
++  if (!tmpl_a || len_a == 0 || !tmpl_b || len_b == 0)
++    return 0.0;
++  try {
++    cv::Mat image_a;
++    std::vector<cv::KeyPoint> kps_a;
++    cv::Mat desc_a;
++    if (!deserialize_bin(tmpl_a, len_a, image_a, kps_a, desc_a))
++      return 0.0;
++
++    cv::Mat image_b;
++    std::vector<cv::KeyPoint> kps_b;
++    cv::Mat desc_b;
++    if (!deserialize_bin(tmpl_b, len_b, image_b, kps_b, desc_b))
++      return 0.0;
++
++    cv::Mat prep_a = preprocess(image_a.data, image_a.cols, image_a.rows);
++    cv::Mat prep_b = preprocess(image_b.data, image_b.cols, image_b.rows);
++    return match_score(prep_a, kps_a, desc_a,
++                       prep_b, kps_b, desc_b);
++  } catch (...) {
++    return 0.0;
++  }
++}
++
++extern "C" void goodix_sigfm_free(void *p) {
++  std::free(p);
++}
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index 25ed10f..90dbf50 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -139,6 +139,11 @@ driver_sources = {
+         [ 'drivers/synaptics/synaptics.c', 'drivers/synaptics/bmkt_message.c' ],
+     'goodixmoc' :
+         [ 'drivers/goodixmoc/goodix.c', 'drivers/goodixmoc/goodix_proto.c' ],
++    'goodix5125' :
++        [ 'drivers/goodix5125/goodix5125.c',
++          'drivers/goodix5125/goodix5125_crypto.c',
++          'drivers/goodix5125/goodix5125_image.c',
++          'drivers/goodix5125/sigfm.cpp' ],
+ }
+ 
+ helper_sources = {
+@@ -148,6 +153,12 @@ helper_sources = {
+         [ 'drivers/aesx660.c' ],
+     'aes3k' :
+         [ 'drivers/aes3k.c' ],
++    'libusb' :
++        [ ],
++    'openssl' :
++        [ ],
++    'opencv' :
++        [ ],
+     'nss' :
+         [ ],
+     'udev' :
+diff --git a/meson.build b/meson.build
+index 823728c..7ae9083 100644
+--- a/meson.build
++++ b/meson.build
+@@ -124,6 +124,7 @@ default_drivers = [
+     'upeksonly',
+     'upekts',
+     'goodixmoc',
++    'goodix5125',
+     'nb1010',
+ 
+     # SPI
+@@ -157,6 +158,7 @@ driver_helper_mapping = {
+     'aes4000' : [ 'aeslib', 'aes3k' ],
+     'uru4000' : [ 'nss' ],
+     'elanspi' : [ 'udev' ],
++    'goodix5125' : [ 'libusb', 'openssl', 'opencv' ],
+     'virtual_image'          : [ 'virtual' ],
+     'virtual_device'         : [ 'virtual' ],
+     'virtual_device_storage' : [ 'virtual' ],
+@@ -230,6 +232,24 @@ foreach i : driver_helpers
+         libfprint_conf.set10('HAVE_UDEV', true)
+ 
+         optional_deps += gudev_dep
++    elif i == 'libusb'
++        libusb_dep = dependency('libusb-1.0', required: false)
++        if not libusb_dep.found()
++            error('libusb-1.0 is required for @0@'.format(driver))
++        endif
++        optional_deps += libusb_dep
++    elif i == 'openssl'
++        openssl_dep = dependency('openssl', required: false)
++        if not openssl_dep.found()
++            error('openssl is required for @0@'.format(driver))
++        endif
++        optional_deps += openssl_dep
++    elif i == 'opencv'
++        opencv_dep = dependency('opencv4', required: false)
++        if not opencv_dep.found()
++            error('opencv4 is required for @0@'.format(driver))
++        endif
++        optional_deps += opencv_dep
+     endif
+ endforeach
+ 
