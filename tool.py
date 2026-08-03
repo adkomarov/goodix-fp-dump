@@ -34,6 +34,10 @@ def connect_device(device: goodix.Device, tls_client: socket.socket):
 
 
 def decode_image(data: bytes):
+    if len(data) % 6 != 0:
+        raise ValueError(
+            f"Truncated packed image: {len(data)} bytes is not divisible by 6")
+
     image: list[int] = []
     for i in range(0, len(data), 6):
         chunk = data[i:i + 6]
@@ -54,9 +58,9 @@ def write_pgm(image: list[int], width: int, height: int, path: str):
             img_str += "\n"
         img_str += "%4d" % image[i] + " "
 
-    file = open(path, "w")
-    file.write(f"P2\n{height} {width}\n4095\n")
-    file.write("\n" + img_str)
+    with open(path, "w") as file:
+        file.write(f"P2\n{height} {width}\n4095\n")
+        file.write("\n" + img_str)
 
 def read_pgm(path: str):
     with open(path, "r") as file:

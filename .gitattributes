@@ -1,0 +1,2 @@
+# Unified-diff context lines contain a required single prefix space.
+goodix5125/patches/*.patch whitespace=-trailing-space

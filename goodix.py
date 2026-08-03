@@ -69,10 +69,16 @@ def encode_message_pack(payload: bytes,
 
 
 def decode_message_pack(data: bytes):
+    if len(data) < 4:
+        raise ValueError("Truncated message-pack header")
+
     length: int = struct.unpack("<H", data[1:3])[0]
 
+    if len(data) < 4 + length:
+        raise ValueError("Truncated message-pack payload")
+
     if sum(data[0:3]) & 0xff != data[3]:
-        raise ValueError("Invalid data")
+        raise ValueError("Invalid message-pack checksum")
 
     return data[4:4 + length], data[0], length
 
@@ -102,14 +108,23 @@ def encode_message_protocol(payload: bytes,
 
 
 def decode_message_protocol(data: bytes, checksum: bool = True):
+    if len(data) < 3:
+        raise ValueError("Truncated message-protocol header")
+
     length: int = struct.unpack("<H", data[1:3])[0]
+
+    if length < 1:
+        raise ValueError("Invalid message-protocol length")
+
+    if len(data) < 3 + length:
+        raise ValueError("Truncated message-protocol payload")
 
     if checksum:
         if data[2 + length] != 0xaa - sum(data[0:2 + length]) & 0xff:
-            raise ValueError("Invalid data")
+            raise ValueError("Invalid message-protocol checksum")
 
     elif data[2 + length] != 0x88:
-        raise ValueError("Invalid data")
+        raise ValueError("Invalid message-protocol marker")
 
     return data[3:2 + length], data[0], length - 1
 
@@ -123,6 +138,9 @@ def check_message_protocol(data: bytes, command: int, checksum: bool = True):
 
 
 def decode_ack(data: bytes):
+    if len(data) < 2:
+        raise ValueError("Truncated acknowledgement")
+
     if not data[1] & 0x1:
         raise ValueError("Invalid data")
 
@@ -138,9 +156,12 @@ def check_ack(data: bytes, command: int):
 
 
 def decode_mcu_state(data: bytes):
+    if len(data) < 14:
+        raise ValueError("Truncated MCU state")
+
     return data[0], data[1] & 0x1 == 0x1, data[1] & 0x2 == 0x2, data[
         1] & 0x4 == 0x4, data[2] >> 4, data[9], struct.unpack(
-            "<H", data[10:11]), data[12], data[13]
+            "<H", data[10:12])[0], data[12], data[13]
 
 
 class Device:
