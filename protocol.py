@@ -2,9 +2,17 @@ import abc
 import struct
 import time
 
-import periphery
-import spidev
 import usb
+
+try:
+    import periphery
+except ModuleNotFoundError:
+    periphery = None
+
+try:
+    import spidev
+except ModuleNotFoundError:
+    spidev = None
 
 
 class Protocol(abc.ABC):
@@ -149,6 +157,10 @@ class SPIProtocol(Protocol):
 
     def __init__(self, vendor, product, timeout=5):
         super().__init__(vendor, product, timeout)
+
+        if periphery is None or spidev is None:
+            raise RuntimeError(
+                "SPI support requires the python-periphery and spidev packages")
 
         self.device: spidev.SpiDev = spidev.SpiDev(0, 0)
         self.interrupt: periphery.CdevGPIO = periphery.CdevGPIO(
