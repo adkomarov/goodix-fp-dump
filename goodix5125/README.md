@@ -76,6 +76,11 @@ Read the provisioning warning above before running:
 ./fingerprint_device_gui.py
 ```
 
+This attended-test configuration deliberately lowers the match threshold from
+20 to 10 and sets `GOODIX5125_ALLOW_LOW_THRESHOLD=1`. A score that previously
+needed stronger or repeated evidence may therefore match immediately. Treat
+this as an accuracy experiment, not as a safe authentication default.
+
 Run the GUI as the desktop user, never with `sudo`. Enrollment shows each blue
 placement instruction for three seconds. Keep the sensor clear while it is
 yellow, remove the finger when prompted, and wait for the next blue instruction.
